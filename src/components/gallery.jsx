@@ -197,6 +197,8 @@ class Gallery extends React.Component{
     this.toggleClusterMember = this.toggleClusterMember.bind(this)
     this.verifyExpandedCluster = this.verifyExpandedCluster.bind(this)
     this.loadModalImage = this.loadModalImage.bind(this)
+    this.handleTileHoverEnter = this.handleTileHoverEnter.bind(this)
+    this.handleTileHoverLeave = this.handleTileHoverLeave.bind(this)
 
     // Gallery is remounted fresh on every person switch (see CLAUDE.md),
     // and ImageScreen only ever renders one once both its face_declared
@@ -257,6 +259,16 @@ class Gallery extends React.Component{
       // view - see _handleKeyDown/startSendToOtherPerson). null means no
       // tile is being forced into edit mode via the keyboard.
       editingFaceId: null,
+      // Face id the mouse is currently over, grid only (not the modal) -
+      // lets C/X/Q/V/R act on whatever's under the cursor as an
+      // additional path alongside the existing click-selection one, per
+      // the user's explicit request (not a replacement - selection-based
+      // bulk actions below still take priority whenever something's
+      // actually selected). null means nothing's hovered. The visual
+      // "mild grow" highlight itself is pure CSS (.img_thumb:hover,
+      // image_tile.css) and doesn't read this - this is only for the
+      // keyboard-hotkey target.
+      hoveredFaceId: null,
       // R hotkey while the modal is open (People tab, "Only Unlabeled
       // Faces" view) - mounts a MutableSelect directly in the modal for
       // the currently-open face, same idea as editingFaceId above but
@@ -686,7 +698,9 @@ class Gallery extends React.Component{
         }
         if (key === 'x'){
           event.preventDefault()
-          this.resolveModalFace('close_assigned')
+          if (this.state.modalItemIndex < 0) return
+          const [, faceId] = this.itemsRef[this.state.modalItemIndex]
+          this.resolveModalFace(this.xHotkeyAction(faceId))
           return
         }
         if (key === 'v' && this.props.only_unverified){
@@ -743,7 +757,16 @@ class Gallery extends React.Component{
         }
         if (key === 'x' && this.state.imgsSelected.length > 0){
           event.preventDefault()
-          this.api_action('close_assigned')
+          // Mirrors lazyImg.jsx's click X button: a still-proposed
+          // .ignore candidate gets flagged for review, not rejected
+          // outright - split the selection in two since it can contain
+          // both types at once (see xHotkeyAction).
+          const uniqSelected = this.get_unique_list()
+          const ignoreTab = this.props.current_person_id === this.props.ignore_person_id
+          const toFlag = ignoreTab ? uniqSelected.filter(id => this._typeById[id] === 'proposed') : []
+          const toUnassign = uniqSelected.filter(id => !toFlag.includes(id))
+          if (toFlag.length) this.runBulkOperation('flag_for_review', toFlag)
+          if (toUnassign.length) this.runBulkOperation('close_assigned', toUnassign)
           return
         }
         if (key === 'v' && this.props.only_unverified && this.state.imgsSelected.length > 0){
@@ -774,6 +797,49 @@ class Gallery extends React.Component{
           if (actionByKey[key]){
             event.preventDefault()
             this.api_action(actionByKey[key])
+            return
+          }
+        }
+      }
+    }
+
+    // Hover-aware C/X/Q/V/R - an ADDITIONAL path alongside the
+    // click-selection block just above, not a replacement (explicit user
+    // request): only takes over when there's genuinely nothing selected
+    // (imgsSelected empty, no expanded-cluster selection either), so an
+    // existing multi-select bulk action can never be hijacked by a mouse
+    // that happens to be resting over some other tile. Same tab/view
+    // gating as the selection-based block. Mirrors each selection-based
+    // case one-for-one, just targeting state.hoveredFaceId instead of
+    // state.imgsSelected - see handleTileHoverEnter/Leave (hoveredFaceId
+    // state comment) for how that's tracked, and xHotkeyAction for why X
+    // needs its own type check here too.
+    if (!this.state.modalOpen && this.props.tab === 'People' && (this.props.unlabeled || this.props.only_unverified)
+        && this.state.imgsSelected.length === 0 && !clusterHasSelection && this.state.hoveredFaceId !== null){
+      const tag = event.target && event.target.tagName
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA'){
+        const key = event.key.toLowerCase()
+        const faceId = this.state.hoveredFaceId
+        if (key === 'r' && !event.shiftKey){
+          event.preventDefault()
+          this.setState({ editingFaceId: faceId })
+          return
+        }
+        if (key === 'x'){
+          event.preventDefault()
+          this.api_action(this.xHotkeyAction(faceId), faceId)
+          return
+        }
+        if (key === 'v' && this.props.only_unverified){
+          event.preventDefault()
+          this.api_action('verify_face', faceId)
+          return
+        }
+        if (this.props.unlabeled){
+          const actionByKey = { c: 'confirm_proposed', q: 'close_unassigned' }
+          if (actionByKey[key]){
+            event.preventDefault()
+            this.api_action(actionByKey[key], faceId)
             return
           }
         }
@@ -948,6 +1014,24 @@ class Gallery extends React.Component{
   unselectAll(){
     this.setState({imgsSelected: []})
     this.setState({lastClicked: -1})
+  }
+
+  // Hover tracking for the additional hover-aware hotkey path (see
+  // state.hoveredFaceId and _handleKeyDown's fallback blocks below) -
+  // mouseenter/mouseleave on each tile's own wrapper div (lazyImg.jsx),
+  // not a document-level listener, so this is naturally scoped to
+  // whichever tile the cursor is actually over.
+  handleTileHoverEnter(faceId){
+    this.setState({ hoveredFaceId: faceId })
+  }
+
+  // Guard against a stale clear: fast mouse movement between two
+  // adjacent tiles can fire the next tile's onMouseEnter before this
+  // one's onMouseLeave (or vice versa) depending on event order - only
+  // clear if we're still the hovered one, so a leave for a tile that's
+  // no longer current can't wipe out a newer enter.
+  handleTileHoverLeave(faceId){
+    this.setState(prevState => prevState.hoveredFaceId === faceId ? { hoveredFaceId: null } : null)
   }
 
 
@@ -1832,6 +1916,17 @@ class Gallery extends React.Component{
   // Resolves the face currently open in the modal (C/X/Q hotkeys - People
   // tab, "Only Unlabeled Faces" view only, see _handleKeyDown) - see
   // closeOrAdvanceModal above for what happens next.
+  // What the X hotkey should actually do for a given face - mirrors
+  // lazyImg.jsx's click X button split (2026-09-16, per the user): a
+  // still-proposed .ignore candidate gets flagged for review instead of
+  // rejected outright, so the hotkey matches whatever clicking that same
+  // tile's X button would do. Every other case (not the ignore tab, or
+  // an already-declared .ignore face) keeps the original close_assigned.
+  xHotkeyAction(faceId){
+    const ignoreTab = this.props.current_person_id === this.props.ignore_person_id
+    return (ignoreTab && this._typeById[faceId] === 'proposed') ? 'flag_for_review' : 'close_assigned'
+  }
+
   resolveModalFace(actionType){
     if (this.state.modalItemIndex < 0) return
     const [, faceId] = this.itemsRef[this.state.modalItemIndex]
@@ -1938,6 +2033,8 @@ class Gallery extends React.Component{
       rowButtonLabel,
       handleRowAction: this.handleRowAction,
       imgsSelected: this.state.imgsSelected,
+      onTileHoverEnter: this.handleTileHoverEnter,
+      onTileHoverLeave: this.handleTileHoverLeave,
       apiUrl: store.get('api_url'),
       accessKey: store.get('access_key'),
       // Folder tiles are ImageFile ids (whole photos), not Face ids -
@@ -2083,9 +2180,16 @@ class Gallery extends React.Component{
                     only meaningful for an already-declared face, so it's
                     only_unverified-only. X/R/Browse apply to both, now
                     that both are review-queue views (see
-                    closeOrAdvanceModal/pageModalSkippingHidden's gating). */}
+                    closeOrAdvanceModal/pageModalSkippingHidden's gating).
+                    X's own label follows xHotkeyAction - "Flag" for a
+                    still-proposed .ignore candidate (matches the click
+                    X button there), "Unassign" otherwise. */}
                 {this.props.unlabeled && <span><kbd>C</kbd> Confirm</span>}
-                <span><kbd>X</kbd> Unassign</span>
+                <span><kbd>X</kbd> {
+                  this.state.modalItemIndex >= 0 &&
+                  this.xHotkeyAction(this.itemsRef[this.state.modalItemIndex][1]) === 'flag_for_review'
+                    ? 'Flag' : 'Unassign'
+                }</span>
                 {this.props.unlabeled && <span><kbd>Q</kbd> Ignore</span>}
                 {this.props.only_unverified && <span><kbd>V</kbd> Verify</span>}
                 <span><kbd>R</kbd> Other person</span>

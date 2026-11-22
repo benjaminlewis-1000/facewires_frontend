@@ -142,7 +142,11 @@ class LazyImage extends React.PureComponent {
       : 'imgDiv' + (this.props.type === 'ignore_review' ? ' imgDivIgnoreReview' : '')
 
     return (
-      <div className={tileClassName}>
+      <div
+        className={tileClassName}
+        onMouseEnter={() => this.props.onTileHoverEnter && this.props.onTileHoverEnter(this.props.face_id)}
+        onMouseLeave={() => this.props.onTileHoverLeave && this.props.onTileHoverLeave(this.props.face_id)}
+      >
         <LazyImageContextWrapper
           menuId={menuId}
           disabled={this.props.isFolderTile}

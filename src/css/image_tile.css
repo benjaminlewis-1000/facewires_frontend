@@ -31,6 +31,20 @@
   opacity: 0.7;
 }
 
+/* Mild hover-grow for the hover-aware hotkeys (gallery.jsx's
+   hoveredFaceId) - deliberately .img_thumb only, NOT .img_thumb_active:
+   a tile that's already click-selected keeps its own selected look
+   untouched on hover, per the user's own call - hovering shouldn't
+   visually layer onto something already clicked. 100px -> 112px fits
+   inside the existing 150px tile box with margin shrunk to match, so
+   this never bleeds into a neighboring tile's box - no z-index/overlap
+   concerns, no transform. */
+.img_thumb:hover {
+  width: 112px;
+  margin: 4px;
+  transition: width 0.12s ease, margin 0.12s ease;
+}
+
 .delete {
   position: relative;
   right: 28px;
