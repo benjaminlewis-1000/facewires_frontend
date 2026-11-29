@@ -11,11 +11,13 @@ import '../css/mediaTimeline.css';
 // same person without that inflating the bar past 1 per bucket (see the
 // backend module's own docstring).
 //
-// Fixed categorical palette (Okabe-Ito, colorblind-safe), assigned in
-// this exact order as people are added and re-assigned by remaining
-// selection order on removal - never a hue generated/cycled on the fly.
-// A pill IS this chart's legend entry (color + name together) - no
-// separate legend block, since the picker sits directly above the chart.
+// Fixed categorical palette (Okabe-Ito, colorblind-safe). Colors are
+// derived at render time from each selected person's position in
+// allPeople (see getSelected() below), which is itself sorted by
+// earliest-valid-date once on fetch - never stored per-person and never
+// reassigned by selection/removal order. That's deliberate: pills, bars,
+// and the person list all need to agree on the same "age" order, and the
+// only source of truth for that order is allPeople itself.
 const PALETTE = [
   '#0072B2', // blue
   '#E69F00', // orange
@@ -49,6 +51,17 @@ function bucketDisplayLabel(granularity, label) {
   return label;
 }
 
+function sortByEarliestDate(people) {
+  return people.slice().sort((a, b) => {
+    if (a.earliest_valid_date_utc == null && b.earliest_valid_date_utc == null) {
+      return a.person_name.localeCompare(b.person_name);
+    }
+    if (a.earliest_valid_date_utc == null) return 1;
+    if (b.earliest_valid_date_utc == null) return -1;
+    return a.earliest_valid_date_utc - b.earliest_valid_date_utc;
+  });
+}
+
 const SETTINGS_KEY = 'media_timeline_selection';
 const GRANULARITIES = [
   { id: 'week', label: 'Week' },
@@ -57,14 +70,24 @@ const GRANULARITIES = [
 ];
 const CHART_HEIGHT = 260;
 
+// Client-side cache for the person list, on top of the backend's own
+// short-TTL cache - avoids even the network round trip every time this
+// tool is reopened within the same browser session. Backend is the
+// source of truth for freshness beyond this window (new declared faces,
+// newly-added people); this is purely a "don't make the user wait again
+// this session" convenience.
+const PEOPLE_CACHE_KEY = 'media_timeline_people_cache';
+const PEOPLE_CACHE_TTL_MS = 10 * 60 * 1000;
+
 class MediaTimelineTool extends React.Component {
   constructor(props) {
     super(props);
     this.state = {
       allPeople: [],
       peopleLoaded: false,
+      peopleLoading: false,
       settingsLoaded: false,
-      selected: [],
+      selectedIds: [],
       searchText: '',
       showDropdown: false,
       granularity: 'month',
@@ -89,20 +112,36 @@ class MediaTimelineTool extends React.Component {
     if (this.saveTimer) clearTimeout(this.saveTimer);
   }
 
+  // allPeople is already sorted earliest-valid-date-first (see
+  // fetchPeople) - filtering it preserves that order, so pills/bars/
+  // colors all agree with the person-list's own age ordering regardless
+  // of the order people were clicked in.
+  getSelected() {
+    const idSet = new Set(this.state.selectedIds);
+    return this.state.allPeople
+      .filter(p => idSet.has(p.id))
+      .map((p, idx) => ({ ...p, color: PALETTE[idx % PALETTE.length] }));
+  }
+
   fetchPeople() {
+    const cached = store.get(PEOPLE_CACHE_KEY);
+    if (cached && cached.data && (Date.now() - cached.ts) < PEOPLE_CACHE_TTL_MS) {
+      this.setState({ allPeople: cached.data, peopleLoaded: true }, () => this.maybeApplySavedSelection());
+      this.refreshPeople(); // quiet background refresh, no loading indicator
+      return;
+    }
+    this.setState({ peopleLoading: true });
+    this.refreshPeople();
+  }
+
+  refreshPeople() {
     withRetry(() => axiosInstance.get(store.get('api_url') + '/media_timeline/people/'))
       .then(resp => {
-        const people = resp.data.slice().sort((a, b) => {
-          if (a.earliest_valid_date_utc == null && b.earliest_valid_date_utc == null) {
-            return a.person_name.localeCompare(b.person_name);
-          }
-          if (a.earliest_valid_date_utc == null) return 1;
-          if (b.earliest_valid_date_utc == null) return -1;
-          return a.earliest_valid_date_utc - b.earliest_valid_date_utc;
-        });
-        this.setState({ allPeople: people, peopleLoaded: true }, () => this.maybeApplySavedSelection());
+        const people = sortByEarliestDate(resp.data);
+        store.set(PEOPLE_CACHE_KEY, { data: people, ts: Date.now() });
+        this.setState({ allPeople: people, peopleLoaded: true, peopleLoading: false }, () => this.maybeApplySavedSelection());
       })
-      .catch(() => this.setState({ peopleLoaded: true }));
+      .catch(() => this.setState({ peopleLoaded: true, peopleLoading: false }));
   }
 
   fetchSavedSelection() {
@@ -118,13 +157,10 @@ class MediaTimelineTool extends React.Component {
     this._applied = true;
     const saved = this._savedValue;
     if (!saved) return;
-    const byId = {};
-    this.state.allPeople.forEach(p => { byId[p.id] = p; });
-    const selected = (saved.person_ids || [])
-      .filter(id => byId[id])
-      .map((id, idx) => ({ id, person_name: byId[id].person_name, color: PALETTE[idx % PALETTE.length] }));
+    const validIds = new Set(this.state.allPeople.map(p => p.id));
+    const selectedIds = (saved.person_ids || []).filter(id => validIds.has(id));
     this.setState({
-      selected,
+      selectedIds,
       granularity: GRANULARITIES.some(g => g.id === saved.granularity) ? saved.granularity : 'month',
       nPeriods: (saved.nPeriods && saved.nPeriods > 0) ? saved.nPeriods : 12,
     }, () => this.fetchCounts());
@@ -134,7 +170,7 @@ class MediaTimelineTool extends React.Component {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       const value = {
-        person_ids: this.state.selected.map(p => p.id),
+        person_ids: this.state.selectedIds,
         granularity: this.state.granularity,
         nPeriods: this.state.nPeriods,
       };
@@ -143,12 +179,12 @@ class MediaTimelineTool extends React.Component {
   }
 
   fetchCounts() {
-    if (this.state.selected.length === 0) {
+    if (this.state.selectedIds.length === 0) {
       this.setState({ buckets: [], series: [], chartError: null });
       return;
     }
     this.setState({ chartLoading: true, chartError: null });
-    const personIds = this.state.selected.map(p => p.id).join(',');
+    const personIds = this.state.selectedIds.join(',');
     withRetry(() => axiosInstance.get(
       store.get('api_url') + `/media_timeline/counts/?person_ids=${personIds}&granularity=${this.state.granularity}&n_periods=${this.state.nPeriods}`
     ))
@@ -157,22 +193,17 @@ class MediaTimelineTool extends React.Component {
   }
 
   handleAddPerson(person) {
-    if (this.state.selected.some(p => p.id === person.id)) return;
-    const color = PALETTE[this.state.selected.length % PALETTE.length];
-    const selected = [...this.state.selected, { id: person.id, person_name: person.person_name, color }];
-    this.setState({ selected, searchText: '', showDropdown: false }, () => {
+    if (this.state.selectedIds.includes(person.id)) return;
+    const selectedIds = [...this.state.selectedIds, person.id];
+    this.setState({ selectedIds, searchText: '', showDropdown: false }, () => {
       this.fetchCounts();
       this.persistSelection();
     });
   }
 
   removePerson(id) {
-    // Re-assign colors by remaining order so the palette is always used
-    // in fixed order from the start, never leaving a "gap" color behind.
-    const selected = this.state.selected
-      .filter(p => p.id !== id)
-      .map((p, idx) => ({ ...p, color: PALETTE[idx % PALETTE.length] }));
-    this.setState({ selected }, () => {
+    const selectedIds = this.state.selectedIds.filter(i => i !== id);
+    this.setState({ selectedIds }, () => {
       this.fetchCounts();
       this.persistSelection();
     });
@@ -194,10 +225,11 @@ class MediaTimelineTool extends React.Component {
   }
 
   renderPicker() {
-    const selectedIds = new Set(this.state.selected.map(p => p.id));
+    const selected = this.getSelected();
+    const selectedIdSet = new Set(this.state.selectedIds);
     const q = this.state.searchText.trim().toLowerCase();
     const matches = q
-      ? this.state.allPeople.filter(p => !selectedIds.has(p.id) && p.person_name.toLowerCase().includes(q)).slice(0, 12)
+      ? this.state.allPeople.filter(p => !selectedIdSet.has(p.id) && p.person_name.toLowerCase().includes(q)).slice(0, 12)
       : [];
 
     return (
@@ -206,7 +238,8 @@ class MediaTimelineTool extends React.Component {
           <input
             type='text'
             className='mtPickerInput'
-            placeholder='Add a person...'
+            placeholder={this.state.peopleLoading ? 'Loading from backend...' : 'Add a person...'}
+            disabled={this.state.peopleLoading}
             value={this.state.searchText}
             onChange={(e) => this.setState({ searchText: e.target.value, showDropdown: true })}
             onFocus={() => this.setState({ showDropdown: true })}
@@ -224,14 +257,14 @@ class MediaTimelineTool extends React.Component {
         </div>
 
         <div className='mtPillRow'>
-          {this.state.selected.map(p => (
+          {selected.map(p => (
             <div key={p.id} className='mtPill' style={{ backgroundColor: pastelOf(p.color), borderColor: p.color }}>
               <span className='mtPillSwatch' style={{ backgroundColor: p.color }} />
               <span className='mtPillName'>{p.person_name}</span>
               <button className='mtPillRemove' onClick={() => this.removePerson(p.id)} aria-label={`Remove ${p.person_name}`}>×</button>
             </div>
           ))}
-          {this.state.selected.length === 0 && (
+          {selected.length === 0 && !this.state.peopleLoading && (
             <span className='mtPillRowEmpty'>No one selected yet - search above to add people.</span>
           )}
         </div>
@@ -273,16 +306,17 @@ class MediaTimelineTool extends React.Component {
   }
 
   renderChart() {
-    const { buckets, series, selected, granularity, chartLoading, chartError } = this.state;
+    const { buckets, series, granularity, chartLoading, chartError, selectedIds } = this.state;
+    const selected = this.getSelected();
 
-    if (selected.length === 0) {
+    if (selectedIds.length === 0) {
       return <div className='mtChartEmpty'>Select at least one person to see their timeline.</div>;
     }
     if (chartError) {
       return <div className='mtChartEmpty mtChartErrorText'>{chartError}</div>;
     }
     if (chartLoading && buckets.length === 0) {
-      return <div className='mtChartEmpty'>Loading...</div>;
+      return <div className='mtChartEmpty'>Loading from backend...</div>;
     }
     if (buckets.length === 0) {
       return <div className='mtChartEmpty'>No data for this range.</div>;
