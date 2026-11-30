@@ -13,6 +13,18 @@ import 'react-contexify/ReactContexify.css';
 
 const PERSON_NAME_MENU_ID = 'menu-person-name';
 
+// birth_date is a plain "YYYY-MM-DD" (no time component) - parsing it
+// with `new Date(iso)` treats it as UTC midnight, which can roll back a
+// day once formatted in a negative-UTC-offset timezone. Pulling the
+// parts out directly and handing them to a local Date (not UTC) avoids
+// that entirely.
+function formatBirthDate(isoDate) {
+  if (!isoDate) return null
+  const [y, m, d] = isoDate.split('-').map(Number)
+  const date = new Date(y, m - 1, d)
+  return date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
 // Stable reference for the "Show ignore review" toggle's off state
 // (below) - gallery.jsx's componentDidUpdate rebuilds itemsRef whenever
 // the ignore_review_ids prop's reference changes, so a fresh `[]`
@@ -132,6 +144,7 @@ class ImageScreen extends React.Component{
     this.handleCheckbox = this.handleCheckbox.bind(this)
     this.bumpHighlightVersion = this.bumpHighlightVersion.bind(this)
     this.openRename = this.openRename.bind(this)
+    this.openBirthDate = this.openBirthDate.bind(this)
     this.setFolderSort = this.setFolderSort.bind(this)
     this.setSortOrder = this.setSortOrder.bind(this)
     this.setMediaFilter = this.setMediaFilter.bind(this)
@@ -533,6 +546,12 @@ class ImageScreen extends React.Component{
     this.props.onRenamePerson && this.props.onRenamePerson(person.id, person.person_name)
   }
 
+  openBirthDate() {
+    const person = this.getSelectedPerson()
+    if (!person) return
+    this.props.onSetBirthDate && this.props.onSetBirthDate(person.id, person.person_name, person.birth_date)
+  }
+
   setFolderSort(newestFirst) {
     this.setState({ folderSortNewestFirst: newestFirst })
   }
@@ -615,6 +634,9 @@ class ImageScreen extends React.Component{
           {highlight_img}
           <PersonNameContextWrapper>
             <span className='header_person_name'>{selectedName}</span>
+            {selectedPerson && selectedPerson.birth_date && (
+              <span className='header_person_birthday'>🎂 {formatBirthDate(selectedPerson.birth_date)}</span>
+            )}
           </PersonNameContextWrapper>
           {this.props.tab === 'People' && (this.props.unlabeled || this.props.only_unverified || this.props.api_id === this.props.ignore_person_id) && (
             // Reminder for gallery.jsx's C/X/R/Q hotkeys (act on whatever's
@@ -777,6 +799,9 @@ class ImageScreen extends React.Component{
         <Menu id={PERSON_NAME_MENU_ID}>
           <Item onClick={this.openRename}>
             Rename person
+          </Item>
+          <Item onClick={this.openBirthDate}>
+            {selectedPerson && selectedPerson.birth_date ? 'Edit birthday' : 'Set birthday'}
           </Item>
         </Menu>
 

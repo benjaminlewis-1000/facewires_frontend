@@ -164,6 +164,82 @@ class RenameModal extends React.Component {
 }
 
 // Same "own its keystroke state locally" reasoning as RenameModal above.
+// A plain HTML date input (native picker, no new dependency) - value is
+// always "" or "YYYY-MM-DD", which is exactly what Person.birth_date's
+// set_birth_date endpoint expects, so no parsing/formatting needed on
+// submit. "Clear" is a first-class action (birth_date is optional/
+// opt-in - see api/views.py's docstring), not just "submit empty".
+class BirthDateModal extends React.Component {
+  constructor(props){
+    super(props);
+    this.state = { value: props.initialValue || '' };
+    this.handleChange = this.handleChange.bind(this);
+    this.handleKeyDown = this.handleKeyDown.bind(this);
+    this.handleConfirm = this.handleConfirm.bind(this);
+    this.handleClear = this.handleClear.bind(this);
+  }
+
+  handleChange(e){
+    this.setState({ value: e.target.value });
+  }
+
+  handleConfirm(){
+    if (!this.state.value) return;
+    this.props.onSubmit(this.state.value);
+  }
+
+  handleClear(){
+    this.props.onSubmit(null);
+  }
+
+  handleKeyDown(e){
+    if (e.key === 'Enter') this.handleConfirm();
+    if (e.key === 'Escape') this.props.onCancel();
+  }
+
+  render(){
+    return (
+      <div className='Overlay RenameOverlay' onClick={this.props.onCancel}>
+        <div className='renameModal' onClick={(e) => e.stopPropagation()}>
+          <h3>Birthday for {this.props.personName}</h3>
+          <input
+            type="date"
+            autoFocus
+            value={this.state.value}
+            onChange={this.handleChange}
+            onKeyDown={this.handleKeyDown}
+          />
+          {this.props.error && (
+            <div className='renameModalError'>{this.props.error}</div>
+          )}
+          <div className='renameModalActions'>
+            <button className='renameCancelBtn' onClick={this.props.onCancel}>
+              Cancel
+            </button>
+            {this.props.initialValue && (
+              <button
+                className='renameCancelBtn'
+                disabled={this.props.submitting}
+                onClick={this.handleClear}
+              >
+                Clear
+              </button>
+            )}
+            <button
+              className='renameConfirmBtn'
+              disabled={this.props.submitting || !this.state.value}
+              onClick={this.handleConfirm}
+            >
+              Confirm
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+// Same "own its keystroke state locally" reasoning as RenameModal above.
 // Reuses the .item/.item:hover styling from image_tile.css (already
 // imported by this file) that mutableSelect.jsx's person-search dropdown
 // uses, for a consistent look, though this is a plain always-open list
@@ -301,6 +377,13 @@ class PicasaScreen extends React.Component{
       renameInitialValue: '',
       renameError: '',
       renameSubmitting: false,
+
+      showBirthDateModal: false,
+      birthDatePersonId: null,
+      birthDatePersonName: '',
+      birthDateInitialValue: '',
+      birthDateError: '',
+      birthDateSubmitting: false,
 
       showMergeModal: false,
       mergeSourceId: null,
@@ -478,6 +561,10 @@ class PicasaScreen extends React.Component{
     this.openRenameModal = this.openRenameModal.bind(this)
     this.closeRenameModal = this.closeRenameModal.bind(this)
     this.submitRename = this.submitRename.bind(this)
+
+    this.openBirthDateModal = this.openBirthDateModal.bind(this)
+    this.closeBirthDateModal = this.closeBirthDateModal.bind(this)
+    this.submitBirthDate = this.submitBirthDate.bind(this)
 
     this.openMergeModal = this.openMergeModal.bind(this)
     this.closeMergeModal = this.closeMergeModal.bind(this)
@@ -1136,6 +1223,14 @@ class PicasaScreen extends React.Component{
     }))
   }
 
+  updatePersonBirthDate(id, birthDate){
+    this.setState(prevState => ({
+      people: prevState.people.map(person =>
+        person.id === id ? { ...person, birth_date: birthDate } : person
+      )
+    }))
+  }
+
   // Shared rename trigger for both the sidebar list buttons
   // (personSidebar.jsx) and the selected person's name in the header
   // (imageScreen.jsx) - lives here since both are siblings under this
@@ -1152,6 +1247,22 @@ class PicasaScreen extends React.Component{
 
   closeRenameModal(){
     this.setState({ showRenameModal: false, renameError: '', renameSubmitting: false })
+  }
+
+  // Same shared-trigger reasoning as openRenameModal above.
+  openBirthDateModal(id, currentName, currentBirthDate){
+    this.setState({
+      showBirthDateModal: true,
+      birthDatePersonId: id,
+      birthDatePersonName: currentName,
+      birthDateInitialValue: currentBirthDate || '',
+      birthDateError: '',
+      birthDateSubmitting: false,
+    })
+  }
+
+  closeBirthDateModal(){
+    this.setState({ showBirthDateModal: false, birthDateError: '', birthDateSubmitting: false })
   }
 
   submitRename(rawValue){
@@ -1176,6 +1287,29 @@ class PicasaScreen extends React.Component{
         this.setState({
           renameSubmitting: false,
           renameError: backendError || "Couldn't rename — please try again.",
+        })
+      })
+  }
+
+  // rawValue is either "YYYY-MM-DD" (BirthDateModal's date input) or
+  // null (its Clear button) - both are exactly what set_birth_date
+  // expects as the request body, no parsing needed here.
+  submitBirthDate(rawValue){
+    const id_num = this.state.birthDatePersonId
+    const url = store.get('api_url') + '/people/' + id_num + '/set_birth_date/'
+
+    this.setState({ birthDateSubmitting: true, birthDateError: '' })
+
+    withRetry(() => axiosInstance.put(url, { birth_date: rawValue }))
+      .then(response => {
+        this.updatePersonBirthDate(id_num, response.data.birth_date)
+        this.setState({ showBirthDateModal: false, birthDateSubmitting: false })
+      })
+      .catch(error => {
+        const backendError = error.response && error.response.data && error.response.data.error
+        this.setState({
+          birthDateSubmitting: false,
+          birthDateError: backendError || "Couldn't save birthday — please try again.",
         })
       })
   }
@@ -1829,6 +1963,7 @@ class PicasaScreen extends React.Component{
           updatePersonList={this.updatePersonList}
           updatePersonCounts={this.updatePersonCounts}
           onRenamePerson={this.openRenameModal}
+          onSetBirthDate={this.openBirthDateModal}
           onRecordUndo={this.pushUndoable}
           refreshVersion={this.state.refreshVersion}
           galleryRef={this.galleryRef}
@@ -1974,6 +2109,17 @@ class PicasaScreen extends React.Component{
                   submitting={this.state.renameSubmitting}
                   onCancel={this.closeRenameModal}
                   onSubmit={this.submitRename}
+                />
+              )}
+
+              {this.state.showBirthDateModal && (
+                <BirthDateModal
+                  personName={this.state.birthDatePersonName}
+                  initialValue={this.state.birthDateInitialValue}
+                  error={this.state.birthDateError}
+                  submitting={this.state.birthDateSubmitting}
+                  onCancel={this.closeBirthDateModal}
+                  onSubmit={this.submitBirthDate}
                 />
               )}
 

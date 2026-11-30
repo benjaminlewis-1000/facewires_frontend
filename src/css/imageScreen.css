@@ -169,6 +169,20 @@
     right: 10%;
 }
 
+/* Shown next to .header_person_name only when Person.birth_date is set
+   (api/views.py's PersonListView) - deliberately small/muted (not the
+   same teal/shadow treatment as the name itself) since this is a minor
+   annotation, not a second heading. */
+.header_person_birthday{
+    font-size: 13px;
+    color: #666;
+    text-shadow: none;
+    font-stretch: normal;
+    margin-left: 10px;
+    vertical-align: middle;
+    display: inline-block;
+}
+
 /* Verify screen's "Group by cluster" checkbox - shares the header's
    right-side slot with .no_classify_checkbox ("Further Images
    Unlikely", always rendered on the People tab regardless of view), so
