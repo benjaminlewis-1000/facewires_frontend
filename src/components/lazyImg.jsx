@@ -144,6 +144,7 @@ class LazyImage extends React.PureComponent {
     return (
       <div
         className={tileClassName}
+        data-face-id={this.props.face_id}
         onMouseEnter={() => this.props.onTileHoverEnter && this.props.onTileHoverEnter(this.props.face_id)}
         onMouseLeave={() => this.props.onTileHoverLeave && this.props.onTileHoverLeave(this.props.face_id)}
       >

@@ -509,6 +509,7 @@ class Gallery extends React.Component{
 
   componentDidMount(){
     document.addEventListener("keydown", this._handleKeyDown);
+    document.addEventListener("mousemove", this._handleMouseMove);
     // Gallery remounts fresh on every person switch (ImageScreen's
     // !this.state.loading render gate tears the old one down rather than
     // updating it in place), so if "Group by cluster" was already on
@@ -538,6 +539,7 @@ class Gallery extends React.Component{
   // actually matches what was added.
   componentWillUnmount(){
     document.removeEventListener("keydown", this._handleKeyDown);
+    document.removeEventListener("mousemove", this._handleMouseMove);
   }
 
   // Which row-action label (if any) this gallery shows - shared by
@@ -1034,6 +1036,37 @@ class Gallery extends React.Component{
     this.setState(prevState => prevState.hoveredFaceId === faceId ? { hoveredFaceId: null } : null)
   }
 
+  // Tracks the cursor's last known viewport position so
+  // recomputeHoverFromCursor (below) can ask "what's actually under the
+  // mouse right now" on demand, independent of mouseenter/mouseleave
+  // firing. Document-level like _handleKeyDown, same mount/unmount
+  // pairing - cheap (just two numbers) at normal mousemove rates.
+  _handleMouseMove = (event) => {
+    this._lastMouseClientX = event.clientX
+    this._lastMouseClientY = event.clientY
+  }
+
+  // Fixes a real gap reported by the user: firing a hover-hotkey action
+  // (api_action/runBulkOperation) hides the acted-on tile immediately
+  // (optimistic setState, see runBulkOperation), which can slide a
+  // *different* tile into the same spot under a cursor that never
+  // actually moved - mouseenter/mouseleave only fire on real pointer
+  // motion crossing an element boundary, so hoveredFaceId stayed pointed
+  // at the now-gone face until the user moved off and back on. Called
+  // from runBulkOperation's setState callback (after the DOM has
+  // actually reflowed), this re-derives hoveredFaceId from where the
+  // mouse really is via elementFromPoint + the tile wrapper's
+  // data-face-id (lazyImg.jsx) - the same source of truth
+  // mouseenter/mouseleave would have used, just polled instead of
+  // event-driven for this one moment.
+  recomputeHoverFromCursor(){
+    if (this._lastMouseClientX == null) return
+    const el = document.elementFromPoint(this._lastMouseClientX, this._lastMouseClientY)
+    const tile = el && el.closest && el.closest('[data-face-id]')
+    const faceId = tile ? Number(tile.getAttribute('data-face-id')) : null
+    this.setState(prevState => prevState.hoveredFaceId === faceId ? null : { hoveredFaceId: faceId })
+  }
+
 
   ///////////////////////////////////////////
   // API calls
@@ -1417,7 +1450,7 @@ class Gallery extends React.Component{
 
     this.setState(prevState => ({
       hidden: [...new Set(prevState.hidden.concat(faceIds))]
-    }))
+    }), () => this.recomputeHoverFromCursor())
 
     bulkFaceOperation(action_type, faceIds, current_person_id)
       .then(response => {
