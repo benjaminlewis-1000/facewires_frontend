@@ -621,6 +621,16 @@ class PicasaScreen extends React.Component{
   // reassigned by someone else in the background over time).
   static PEOPLE_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
+  // If the VERY FIRST fetchPeopleList() (the full-counts pass right after
+  // fetchPeopleNamesOnly) fails, retry on this short backoff instead of
+  // leaving the sidebar's "still loading" notice/placeholders up for the
+  // full 10-minute PEOPLE_REFRESH_INTERVAL_MS above - that's the only
+  // thing that otherwise would have retried it. Only applies before
+  // counts_fetched ever goes true once; a later reconciliation failure
+  // (counts already on screen) still just waits for the next periodic
+  // tick, same as before.
+  static PEOPLE_LIST_INITIAL_RETRY_DELAYS_MS = [5000, 15000, 30000];
+
   // How often to refetch the Tools tab's Server Stats numbers in the
   // background, same cadence as the people-list reconciliation above.
   static SERVER_STATS_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
@@ -812,6 +822,7 @@ class PicasaScreen extends React.Component{
     clearInterval(this.applicationErrorsRefreshInterval)
     clearTimeout(this.authBounceBannerTimeout)
     clearTimeout(this.deferredFetchesTimeout)
+    clearTimeout(this._peopleListInitialRetryTimer)
     document.removeEventListener("keydown", this._handleUndoRedoKeyDown)
   }
 
@@ -971,27 +982,110 @@ class PicasaScreen extends React.Component{
     })
   }
 
+  // Merges one page's worth of rows into state.people by id, leaving
+  // array order/identity alone otherwise. Used by fetchPeopleList below
+  // so each page's real counts render as soon as that page lands,
+  // instead of waiting for every page to finish.
+  mergePeoplePage(rows){
+    if (rows.length === 0) return
+    this.setState(prevState => {
+      const byId = new Map(rows.map(r => [r.id, r]))
+      let changed = false
+      const merged = prevState.people.map(p => {
+        if (byId.has(p.id)){
+          changed = true
+          return { ...p, ...byId.get(p.id) }
+        }
+        return p
+      })
+      // Safety net for a row this page returned that isn't already in
+      // state.people - shouldn't normally happen (fetchPeopleNamesOnly's
+      // fast pass already seeded every id first), but cheap insurance
+      // against a race with someone else creating a person mid-session.
+      const existingIds = new Set(prevState.people.map(p => p.id))
+      const newOnes = rows.filter(r => !existingIds.has(r.id))
+      let people = merged
+      if (newOnes.length > 0){
+        people = merged.concat(newOnes)
+        people.sort(this.compareNames)
+        changed = true
+      }
+      return changed ? { people } : null
+    })
+  }
+
   // Fills in the real counts (num_possibilities/num_unverified_faces/etc)
   // on top of whatever fetchPeopleNamesOnly already rendered - called once
   // right after that fast pass (see componentDidMount) and again every
-  // PEOPLE_REFRESH_INTERVAL_MS afterward to reconcile. No special-casing
-  // needed for "is this the first full fetch or a later reconciliation" -
-  // a plain replace of state.people is exactly "fill the counts in" the
-  // first time and "reconcile" every time after.
+  // PEOPLE_REFRESH_INTERVAL_MS afterward to reconcile.
+  //
+  // Paginated and merged page-by-page (2026-12-14, per the user's own
+  // request to see counts incrementally rather than all at once) instead
+  // of compile_api_list's "collect every page, then one setState" shape -
+  // each page's rows are merged into state.people as soon as that page's
+  // request resolves, so people with something to review show up
+  // progressively as pages land rather than the whole sidebar jumping
+  // from empty to full at the very end. The backend (PersonListView)
+  // sorts Unassigned/.ignore - the two biggest galleries - into the LAST
+  // page(s), so no special-casing is needed here to get "big galleries
+  // last" - plain page-arrival order already does it.
   fetchPeopleList(){
-    return this.compile_api_list(this.state.people_url, 'name_array').then(
-      (resp) => {
-        resp.sort(this.compareNames)
-        resp = resp.filter(element => element.num_faces > 0 || element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === ".ignore")
-        this.setState({ people: resp, counts_fetched: true })
-        console.log("Reconciled people counts from backend", resp)
-      }
-    ).catch((error) => {
+    return this._fetchPeopleListPaginated().then(() => {
+      this.setState({ counts_fetched: true })
+      this._peopleListInitialRetryAttempt = 0
+    }).catch((error) => {
       logInitialFetchFailure('people list', error)
       // isAuthFailure errors are left alone (axios_setup.jsx's interceptor
       // already redirects) - everything else here is a background
       // reconciliation failure, not worth surfacing as a blocking error
       // screen since the names-only pass already has something on screen.
+      if (isAuthFailure(error)) return
+
+      // Counts have never loaded even once yet - don't leave the sidebar's
+      // loading notice/placeholders up until the next 10-minute periodic
+      // tick (see PEOPLE_LIST_INITIAL_RETRY_DELAYS_MS above). Once counts
+      // have loaded at least once, a later failure is a normal background
+      // reconciliation miss and is left to the periodic interval as before.
+      if (this.state.counts_fetched) return
+
+      const attempt = this._peopleListInitialRetryAttempt || 0
+      const delays = PicasaScreen.PEOPLE_LIST_INITIAL_RETRY_DELAYS_MS
+      if (attempt >= delays.length) return
+
+      this._peopleListInitialRetryAttempt = attempt + 1
+      this._peopleListInitialRetryTimer = setTimeout(() => {
+        this.fetchPeopleList()
+      }, delays[attempt])
+    })
+  }
+
+  // Same pagination shape as compile_api_list (fetch page 1, then the
+  // rest via mapWithConcurrency), but merges each page's filtered rows
+  // into state.people immediately instead of accumulating them into one
+  // array to return/setState at the end.
+  _fetchPeopleListPaginated = async () => {
+    const base_url = this.state.people_url
+    const filterRow = (row) => row.num_faces > 0 || row.person_name === "_NO_FACE_ASSIGNED_" || row.person_name === ".ignore"
+
+    const firstPageResp = await this.fetchAPIURL(base_url)
+    const firstPageData = firstPageResp.data
+    this.mergePeoplePage(firstPageData.results.filter(filterRow))
+
+    const pageSize = firstPageData.results.length
+    if (!firstPageData.next || pageSize === 0) return
+
+    const totalPages = Math.ceil(firstPageData.count / pageSize)
+    const remainingUrls = []
+    for (let page = 1; page < totalPages; page++){
+      const url = new URL(base_url)
+      url.searchParams.set('limit', pageSize)
+      url.searchParams.set('offset', page * pageSize)
+      remainingUrls.push(url.toString())
+    }
+
+    await mapWithConcurrency(remainingUrls, PAGINATION_CONCURRENCY, async (url) => {
+      const resp = await this.fetchAPIURL(url)
+      this.mergePeoplePage(resp.data.results.filter(filterRow))
     })
   }
 
