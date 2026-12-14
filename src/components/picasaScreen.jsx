@@ -339,6 +339,17 @@ class PicasaScreen extends React.Component{
       names_fetched: false,
       dirs_fetched: false,
       params_fetched: false,
+      // Separate from names_fetched - true once the FULL counts fetch
+      // (fetchPeopleList, not fetchPeopleNamesOnly's fast pass) has
+      // completed at least once. Every count field other than num_faces
+      // (num_possibilities/num_unverified_faces/num_ignore_review/etc) is
+      // a zeroed placeholder, not a real 0, until this flips - personSidebar.jsx
+      // uses it to style those placeholders differently and to warn when
+      // a filtered (unlabeled/unverified) view might be hiding people
+      // whose real counts just haven't arrived yet. Per the user's own
+      // request (2026-12-14) after noticing the unlabeled-faces view can
+      // show an empty list during that window.
+      counts_fetched: false,
       tab: 'People',
       unlabeled_toggle: false,
       only_unverified_toggle: false,
@@ -520,21 +531,17 @@ class PicasaScreen extends React.Component{
 
       store.set('access_key', access_key);
 
-      // Read the sibling flags off prevState, not this.state - three
-      // independent fetches (params/people/folders) each flip their own
-      // "fetched" flag and check whether the other two are already done
-      // to decide when to clear `loading`. Reading this.state directly
-      // used to race: if two fetches resolved close enough together that
-      // React batched their setState calls, a callback could read a
-      // stale this.state that hadn't yet picked up a sibling's flag,
-      // so `loading` never got cleared - the app-level "sits and spins"
-      // bug. Combining the flag-set and the loading check into one
-      // functional setState update makes it atomic against prevState.
-      this.setState(prevState => {
-        const next = { params_fetched: true }
-        if (prevState.names_fetched && prevState.dirs_fetched) next.loading = false
-        return next
-      })
+      // `loading` (the app-wide blocking spinner) now only ever waits on
+      // THIS fetch - people/folders used to all have to finish together
+      // before anything rendered, even though the active tab only ever
+      // needs one of them. Each tab now gates on its own fetched flag
+      // instead (see renderSidebar()) - the People tab doesn't wait on
+      // folders finishing, the Folders tab doesn't wait on people, and
+      // neither waits on the other once params (access_key, needed for
+      // every image URL) is in. Per the user's own request (2026-12-14)
+      // to progressively show what's ready instead of blocking on
+      // everything at once.
+      this.setState({ params_fetched: true, loading: false })
     })
     .catch((error) => {
       logInitialFetchFailure('parameters', error)
@@ -727,7 +734,13 @@ class PicasaScreen extends React.Component{
       // let data = this.getNames(next_url);
       // console.log(data)
       next_url = null
-      this.fetchPeopleList(true)
+      // Fast pass first (renders the list + picks up sentinel ids), then
+      // the full counts fetch fills in num_possibilities/etc on top of it
+      // once ready - see fetchPeopleNamesOnly/fetchPeopleList's own
+      // comments. Sequenced via .then() rather than fired in parallel so
+      // the full-counts request doesn't land before state.people even
+      // exists yet.
+      this.fetchPeopleNamesOnly().then(() => this.fetchPeopleList())
       this.compile_api_list(this.state.dir_url, 'folder_aray').then(
         (resp) =>{
           resp.sort(compareDirectories)
@@ -738,14 +751,11 @@ class PicasaScreen extends React.Component{
             }
           }
           // console.log("Folder length after: ", resp.length)
-          // See the params-fetch handler above for why this is one
-          // functional setState keyed off prevState rather than a
-          // separate this.state.names_fetched/params_fetched check.
-          this.setState(prevState => {
-            const next = { folders: resp, dirs_fetched: true }
-            if (prevState.names_fetched && prevState.params_fetched) next.loading = false
-            return next
-          })
+          // No longer touches the app-wide `loading` flag - see the
+          // params-fetch handler above. The Folders tab gates on
+          // dirs_fetched directly (renderSidebar()), independent of
+          // whether people has finished.
+          this.setState({ folders: resp, dirs_fetched: true })
 
           console.log(this.state)
         }
@@ -759,7 +769,7 @@ class PicasaScreen extends React.Component{
     }
 
     this.peopleRefreshInterval = setInterval(
-      () => this.fetchPeopleList(false),
+      () => this.fetchPeopleList(),
       PicasaScreen.PEOPLE_REFRESH_INTERVAL_MS
     )
 
@@ -852,8 +862,9 @@ class PicasaScreen extends React.Component{
   // being fetched from here means it starts warm on page load instead of
   // only once someone opens the Tools tab) - isInitial controls whether a
   // failure sets serverStatsError (first load only; a background refresh
-  // failing just leaves the last-known numbers on screen, same pattern as
-  // fetchPeopleList's isInitial handling above).
+  // failing just leaves the last-known numbers on screen, same "a
+  // background reconciliation failure shouldn't blank out what's already
+  // on screen" reasoning as fetchPeopleList's own error handling).
   fetchServerStats(isInitial){
     this.setState(isInitial ? { serverStatsLoading: true, serverStatsError: null } : {})
     return withRetry(() => axiosInstance.get(store.get('api_url') + '/server_stats/'))
@@ -891,62 +902,96 @@ class PicasaScreen extends React.Component{
     }
   }
 
-  // Fetch the people list and refresh state.people. On the initial call
-  // (isInitial=true) this also does one-time setup: names_fetched/loading
-  // flags and locating the special Unassigned/.ignore person ids. Later
-  // calls (from the periodic refresh) just reconcile the counts.
-  fetchPeopleList(isInitial){
+  // Zero-value defaults for every count field the FULL person_list
+  // response carries that the fast ?names_only=true one (below) doesn't -
+  // PersonSidebar reads all of these directly (value.num_possibilities
+  // etc.) with no undefined-guarding of its own, so the fast pass's
+  // people objects need them explicitly zeroed, not just absent.
+  // "0 pending" reads the same as "nothing known yet" and self-corrects
+  // within a second or two once fetchPeopleList's full response lands.
+  static ZERO_COUNT_FIELDS = {
+    num_possibilities: 0, num_possibilities_video: 0, num_possibilities_image: 0,
+    num_unverified_faces: 0,
+    num_ignore_review: 0, num_ignore_review_video: 0, num_ignore_review_image: 0,
+    num_review_flagged: 0, num_review_flagged_video: 0, num_review_flagged_image: 0,
+    num_review_flagged_unverified: 0, num_review_flagged_no_proposal: 0,
+  };
+
+  // The sidebar's fast first pass (2026-12-14, per the user's own request
+  // to "segment people out so the list populates quickly, then we get
+  // counts as they are available") - ?names_only=true skips the backend's
+  // per-person live-count fan-out entirely (api/views.py), so this
+  // resolves in a fraction of the time fetchPeopleList below does. Does
+  // all the one-time initial setup (names_fetched/loading flags, locating
+  // the Unassigned/.ignore sentinel ids, picking the initial selection) -
+  // fetchPeopleList itself no longer does any of that (see its own
+  // comment), it's purely a "fill the real counts in" pass now.
+  fetchPeopleNamesOnly(){
+    const namesOnlyUrl = new URL(this.state.people_url)
+    namesOnlyUrl.searchParams.set('names_only', 'true')
+    return this.compile_api_list(namesOnlyUrl.toString(), 'name_array').then(
+      (resp) => {
+        resp.sort(this.compareNames)
+        resp = resp.filter(element => element.num_faces > 0 || element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === ".ignore")
+        resp = resp.map(element => ({ ...PicasaScreen.ZERO_COUNT_FIELDS, ...element }))
+
+        var unassigned_person_id = resp.find(element =>element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === 'Unassigned');
+        var ignore_person_id = resp.find(element =>element.person_name === ".ignore" );
+
+        // An empty (or malformed - missing the special Unassigned/.ignore
+        // records) people list used to crash here (resp[0]/.id on
+        // undefined) with no .catch anywhere in the chain, which left
+        // `loading` stuck true forever instead of showing anything.
+        if (resp.length === 0 || !unassigned_person_id || !ignore_person_id){
+          console.log("People list came back empty or missing special records", resp)
+          this.setState({loading: false, loadError: "Couldn't load your people list from the server. Please try again."})
+          return
+        }
+
+        console.log("Getting people (names only)")
+        console.log(resp)
+
+        // No longer touches the app-wide `loading` flag - see the
+        // params-fetch handler above. The People tab gates on
+        // names_fetched directly (renderSidebar()), independent of
+        // whether folders has finished.
+        this.setState({
+          people: resp,
+          names_fetched: true,
+          api_id: resp[0].id,
+          unassigned_id: unassigned_person_id.id,
+          ignore_person_id: ignore_person_id.id,
+        })
+      }
+    ).catch((error) => {
+      logInitialFetchFailure('people list (names only)', error)
+      if (!isAuthFailure(error)){
+        this.setState({loading: false, loadError: "Couldn't reach the server. Please check your connection and try again."})
+      }
+    })
+  }
+
+  // Fills in the real counts (num_possibilities/num_unverified_faces/etc)
+  // on top of whatever fetchPeopleNamesOnly already rendered - called once
+  // right after that fast pass (see componentDidMount) and again every
+  // PEOPLE_REFRESH_INTERVAL_MS afterward to reconcile. No special-casing
+  // needed for "is this the first full fetch or a later reconciliation" -
+  // a plain replace of state.people is exactly "fill the counts in" the
+  // first time and "reconcile" every time after.
+  fetchPeopleList(){
     return this.compile_api_list(this.state.people_url, 'name_array').then(
       (resp) => {
         resp.sort(this.compareNames)
         resp = resp.filter(element => element.num_faces > 0 || element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === ".ignore")
-        this.setState({'people': resp})
-
-        if (isInitial){
-          var unassigned_person_id = resp.find(element =>element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === 'Unassigned');
-          var ignore_person_id = resp.find(element =>element.person_name === ".ignore" );
-
-          // An empty (or malformed - missing the special Unassigned/.ignore
-          // records) people list used to crash here (resp[0]/.id on
-          // undefined) with no .catch anywhere in the chain, which left
-          // `loading` stuck true forever instead of showing anything.
-          if (resp.length === 0 || !unassigned_person_id || !ignore_person_id){
-            console.log("People list came back empty or missing special records", resp)
-            this.setState({loading: false, loadError: "Couldn't load your people list from the server. Please try again."})
-            return
-          }
-
-          console.log("Getting people")
-          console.log(resp)
-          console.log(unassigned_person_id)
-          console.log(ignore_person_id)
-
-          // See the params-fetch handler above for why this is one
-          // functional setState keyed off prevState rather than a
-          // separate this.state.dirs_fetched/params_fetched check.
-          this.setState(prevState => {
-            const next = {
-              names_fetched: true,
-              api_id: resp[0].id,
-              unassigned_id: unassigned_person_id.id,
-              ignore_person_id: ignore_person_id.id,
-            }
-            if (prevState.dirs_fetched && prevState.params_fetched) next.loading = false
-            return next
-          })
-
-          console.log(this.state)
-        } else {
-          console.log("Reconciled people counts from backend", resp)
-        }
+        this.setState({ people: resp, counts_fetched: true })
+        console.log("Reconciled people counts from backend", resp)
       }
     ).catch((error) => {
       logInitialFetchFailure('people list', error)
-      // See the params-fetch catch above for why an auth failure
-      // specifically is left alone rather than shown as a server error.
-      if (isInitial && !isAuthFailure(error)){
-        this.setState({loading: false, loadError: "Couldn't reach the server. Please check your connection and try again."})
-      }
+      // isAuthFailure errors are left alone (axios_setup.jsx's interceptor
+      // already redirects) - everything else here is a background
+      // reconciliation failure, not worth surfacing as a blocking error
+      // screen since the names-only pass already has something on screen.
     })
   }
 
@@ -1950,9 +1995,22 @@ class PicasaScreen extends React.Component{
     }
       
     if ( this.state.tab === "People" ){
+      // Gates on names_fetched alone now, not the old app-wide `loading`
+      // flag that also waited on folders finishing - see componentDidMount's
+      // people/folder fetch handlers. A slow/still-loading folder list no
+      // longer blocks the People tab from showing as soon as its own data
+      // is ready.
+      if (!this.state.names_fetched) {
+        return (
+          <div className='tabLoadingPlaceholder'>
+            <CircleLoader size={60} color={"#993333"} loading={true} />
+            <p>Loading people...</p>
+          </div>
+        )
+      }
       return (
       <div>
-        <PersonSidebar people={this.state.people} setSource={this.setApiUrl} unlabeled={this.state.unlabeled_toggle} only_unverified={this.state.only_unverified_toggle} onRenamePerson={this.openRenameModal} onMergePerson={this.openMergeModal} reviewFlaggedOnly={this.state.reviewFlaggedOnly} onSelectReviewFlagged={this.selectReviewFlagged} reviewFlaggedUnverifiedOnly={this.state.reviewFlaggedUnverifiedOnly} onSelectReviewFlaggedUnverified={this.selectReviewFlaggedUnverified} possMediaFilter={this.state.possMediaFilter} reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly} onSelectReviewFlaggedNoProposal={this.selectReviewFlaggedNoProposal} showIgnoreReview={this.state.showIgnoreReview} />
+        <PersonSidebar people={this.state.people} setSource={this.setApiUrl} unlabeled={this.state.unlabeled_toggle} only_unverified={this.state.only_unverified_toggle} onRenamePerson={this.openRenameModal} onMergePerson={this.openMergeModal} reviewFlaggedOnly={this.state.reviewFlaggedOnly} onSelectReviewFlagged={this.selectReviewFlagged} reviewFlaggedUnverifiedOnly={this.state.reviewFlaggedUnverifiedOnly} onSelectReviewFlaggedUnverified={this.selectReviewFlaggedUnverified} possMediaFilter={this.state.possMediaFilter} reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly} onSelectReviewFlaggedNoProposal={this.selectReviewFlaggedNoProposal} showIgnoreReview={this.state.showIgnoreReview} countsLoaded={this.state.counts_fetched} />
         <ImageScreen
           tab={this.state.tab}
           api_source={this.state.api_source}
@@ -1983,6 +2041,16 @@ class PicasaScreen extends React.Component{
     }
 
     if ( this.state.tab === "Folders" ){
+      // See the People tab's own names_fetched gate just above - same
+      // reasoning, independent of whether people has finished.
+      if (!this.state.dirs_fetched) {
+        return (
+          <div className='tabLoadingPlaceholder'>
+            <CircleLoader size={60} color={"#993333"} loading={true} />
+            <p>Loading folders...</p>
+          </div>
+        )
+      }
       return (
       <div>
         <FolderSidebar folders={this.state.folders} setSource={this.setApiUrl} />

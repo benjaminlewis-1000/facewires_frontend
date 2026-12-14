@@ -112,3 +112,43 @@ https://stackoverflow.com/questions/2836827/how-do-you-add-a-scroll-bar-to-a-div
   background-color: #eef0ea;
   border-bottom: 1px solid #DDDDDD;
 }
+
+/* personSidebar.jsx's countsStillLoading notice - shown instead of
+   silently rendering an empty/incomplete list while the unlabeled/
+   unverified filters are active but the real counts (everything besides
+   num_faces) haven't arrived from the full person_list fetch yet. */
+.sidebarCountsLoadingNotice{
+  padding: 6px 15px;
+  cursor: default;
+  color: #8a6d1d;
+  font-style: italic;
+  font-size: 12px;
+  background-color: #fdf6e3;
+  border-bottom: 1px solid #DDDDDD;
+}
+
+/* personSidebar.jsx's makePerson() - wraps a row's count parenthetical
+   when it's one of the not-yet-loaded fields (everything but num_faces,
+   see countIsPlaceholder), so a "(0)" reads as "not known yet" rather
+   than a real, confirmed zero. */
+.sidebarCountPlaceholder{
+  color: #aaaaaa;
+  font-style: italic;
+}
+
+/* Per-tab loading placeholder (picasaScreen.jsx's renderSidebar()) -
+   shown in place of a tab's sidebar+gallery while just THAT tab's own
+   data (people or folders) is still in flight, independent of whether
+   the other tab's data is ready. Small/inline, not the app-wide
+   full-screen spinner (.spinBackground) - this only ever replaces the
+   content area below the always-visible menu bar. */
+.tabLoadingPlaceholder{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  margin-top: calc(var(--menu-bar-height) + 100px);
+  color: #666;
+  font-size: 14px;
+}

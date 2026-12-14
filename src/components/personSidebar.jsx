@@ -233,10 +233,19 @@ class PersonSidebar extends React.Component {
     var className = selected ? 'click-state' : 'base-state'; // this.state.id === this.props.personSelected ? 'click-state' : 'base-state';
     // console.log(this.state.id, this.props.personSelected)
 
-    var text = ""
+    var namePart = value.person_name
+    var countText = ""
+    // Every count field this branch shows other than num_faces
+    // (num_possibilities/num_unverified_faces/num_ignore_review) is a
+    // zeroed placeholder, not a real 0, until picasaScreen.jsx's full
+    // counts fetch completes - see its own countsLoaded prop comment.
+    // The plain num_faces branch (the trailing `else` below) is NEVER a
+    // placeholder - fetchPeopleNamesOnly's fast pass already provides the
+    // real value for that one.
+    var countIsPlaceholder = !this.props.countsLoaded && (unlabeled || value.person_name === "Unassigned" || unverified)
     // Always make the Unassigned person show the num_possibilities.
     // The other switches change values according to the toggles
-    // at the top of the screen -- "only unlabeled faces" and 
+    // at the top of the screen -- "only unlabeled faces" and
     // "only unverified faces" respectively
     if (unlabeled || value.person_name === "Unassigned"){
       // While "Only Unlabeled Faces" is on and imageScreen.jsx's
@@ -272,13 +281,13 @@ class PersonSidebar extends React.Component {
       // gallery.jsx's divider between the two groups. Only shown as a split
       // when there's actually something to split, so most rows keep the
       // plain single-number look they've always had.
-      text = ignoreReviewCount > 0
-        ? `${value.person_name}   (${possibilityCount} | ${ignoreReviewCount})`
-        : `${value.person_name}   (${possibilityCount})`
+      countText = ignoreReviewCount > 0
+        ? `${possibilityCount} | ${ignoreReviewCount}`
+        : `${possibilityCount}`
     }else if (unverified){
-      text = `${value.person_name}   (${value.num_unverified_faces})`
+      countText = `${value.num_unverified_faces}`
     }else{
-      text = `${value.person_name}   (${value.num_faces})`
+      countText = `${value.num_faces}`
     }
     return(
       <SidebarPersonContextWrapper key={index} id={value.id} name={value.person_name}>
@@ -287,7 +296,7 @@ class PersonSidebar extends React.Component {
           onClick = {() =>  this.handleClick(index, value.url, value.id)  }
           onDrop = {() => {console.log("Dropped on me!")}}
         >
-          {text}
+          {namePart}   <span className={countIsPlaceholder ? 'sidebarCountPlaceholder' : ''}>({countText})</span>
         </button>
       </SidebarPersonContextWrapper>
     );
@@ -387,6 +396,15 @@ class PersonSidebar extends React.Component {
     var only_unlabeled = this.props.unlabeled
     var only_unverified = this.props.only_unverified
 
+    // Both filters hide anyone whose relevant count is 0 (getFilteredEntries'
+    // passesFilter) - while counts_fetched is still false, EVERY count other
+    // than num_faces is a zeroed placeholder (picasaScreen.jsx), so this
+    // view can show an empty or badly-incomplete list for a few seconds
+    // right after the fast names-only pass renders, before anyone's real
+    // numbers have arrived. Per the user's own report (2026-12-14) after
+    // seeing exactly this - an explicit notice beats a silently-empty list.
+    const countsStillLoading = !this.props.countsLoaded && (only_unlabeled || only_unverified)
+
     const entries = this.getFilteredEntries()
     // flatMap rather than map - .ignore's row needs to expand into two
     // rows (itself plus the subordinate "Flagged for review" row right
@@ -434,6 +452,11 @@ class PersonSidebar extends React.Component {
           //   (e) => this.props.setState(this.state.person)
           // }
          >
+          {countsStillLoading && (
+            <div className="sidebarCountsLoadingNotice">
+              Still loading counts - this list may be incomplete for a moment.
+            </div>
+          )}
           {only_unverified && (
             // Non-clickable - stands in for the Unassigned row this
             // screen hides (see getFilteredEntries), since Unassigned's
