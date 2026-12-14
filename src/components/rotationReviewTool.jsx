@@ -1,8 +1,10 @@
 import React from 'react';
+import Modal from 'react-modal';
 import store from 'store';
 import axiosInstance from './axios_setup';
 import { withRetry } from './apiRetry';
 import '../css/rotationReview.css';
+import '../css/imageModal.css';
 
 // Backend: api/rotation_review/ (django_picasa) - images a landmark-geometry
 // audit flagged as possibly rotated. GET lists the FLAGGED backlog, in a
@@ -111,16 +113,6 @@ function currentDirection(row, visualDeg) {
   return angleToDirection(defaultAngle(row) + visualDeg)
 }
 
-// Picks whichever value congruent to `target` (mod 360) is numerically
-// closest to `reference` - used so a CSS rotate() jump (e.g. the
-// double-click "view original" jump) takes the short way around instead of
-// spinning past 180 degrees the long way just because the raw target
-// angle happened to land on the far side.
-function nearestEquivalentAngle(target, reference) {
-  const delta = (((target - reference) % 360) + 540) % 360 - 180
-  return reference + delta
-}
-
 // Deliberately inverted from the backend's own "cw"/"ccw" contract words -
 // see directionToAngle's comment above: confirming the backend's "cw"
 // visually rotates the image counter-clockwise (and vice versa), which
@@ -159,6 +151,17 @@ class RotationReviewTool extends React.Component {
       // keypress with the cursor over empty space between tiles is a
       // no-op rather than acting on whatever was last hovered.
       hoveredTileId: null,
+      // Id of the tile whose large-preview modal is currently open, or
+      // null - double-click opens it (see openRotationModal), replacing
+      // the old "jump to the proposed correction" preview, which per the
+      // user's own report (2026-12-14) wasn't getting used. While a
+      // modal is open, handleKeyDown's rotate hotkeys act on THIS id
+      // instead of hoveredTileId (the grid is covered by the overlay, so
+      // hover doesn't apply) - both the modal's own image and the grid
+      // tile behind it read rotation off the exact same tileState entry,
+      // so a hotkey rotates both in lockstep with no separate sync logic
+      // needed.
+      modalOpenForId: null,
     }
     this.gridWrapperRef = React.createRef()
     // One shuffle seed per mount, sent on every fetch (initial and more) so
@@ -172,7 +175,8 @@ class RotationReviewTool extends React.Component {
     this.fetchMore = this.fetchMore.bind(this)
     this.handleToggleDismissed = this.handleToggleDismissed.bind(this)
     this.handleCycleDirection = this.handleCycleDirection.bind(this)
-    this.handleViewProposed = this.handleViewProposed.bind(this)
+    this.openRotationModal = this.openRotationModal.bind(this)
+    this.closeRotationModal = this.closeRotationModal.bind(this)
     this.handleRowAction = this.handleRowAction.bind(this)
     this.handleConfirmSingle = this.handleConfirmSingle.bind(this)
     this.handleResize = this.handleResize.bind(this)
@@ -196,15 +200,28 @@ class RotationReviewTool extends React.Component {
     document.removeEventListener('keydown', this.handleKeyDown)
   }
 
-  // Left/A rotates the hovered tile the same way its own left arrow button
+  // Left/A rotates the active tile the same way its own left arrow button
   // would (handleCycleDirection(id, true)); Right/D the same as its right
   // button (forward=false) - see handleCycleDirection's own comment for why
   // "forward" isn't simply "visually clockwise". Mirrors each button's own
   // disabled condition (dismissed or already mid-submit) rather than
   // introducing a second guard that could drift out of sync with it.
+  //
+  // "Active tile" is modalOpenForId while the large-preview modal is open
+  // (the grid behind it is covered, so hover doesn't apply), falling back
+  // to hoveredTileId otherwise - same hotkeys, same handleCycleDirection
+  // call either way, so a rotation made via the modal and one made by
+  // hovering a grid tile are indistinguishable to the rest of the
+  // component. Escape closes the modal, same as every other modal in this
+  // app.
   handleKeyDown(event) {
+    if (event.key === 'Escape' && this.state.modalOpenForId != null) {
+      event.preventDefault()
+      this.closeRotationModal()
+      return
+    }
     if (event.ctrlKey || event.metaKey || event.altKey) return
-    const id = this.state.hoveredTileId
+    const id = this.state.modalOpenForId != null ? this.state.modalOpenForId : this.state.hoveredTileId
     if (id == null) return
     const t = this.state.tileState[id]
     if (!t || t.dismissed || this.state.rowBusy[id]) return
@@ -381,29 +398,20 @@ class RotationReviewTool extends React.Component {
     })
   }
 
-  // Double-click preview to jump straight to the backend's PROPOSED
-  // correction (the tile's default is now the original orientation - see
-  // the module comment up top - so this is the one quick way to check what
-  // the algorithm actually guessed). Sets visualDeg to 0, which cancels the
-  // default's original-orientation override and lets the server-rendered
-  // preview (already snapToDirection(proposed_rotation_degrees)) show
-  // through as-is, so currentDirection resolves to the proposed direction
-  // directly rather than a separate display-only overlay - hitting the
-  // rotate arrows right after a double-click correctly starts from the
-  // proposed direction as the base. nearestEquivalentAngle picks the
-  // representation of that target closest to the tile's current visualDeg,
-  // so the jump itself is also a short, sensible spin rather than an
-  // arbitrary one.
-  handleViewProposed(row) {
-    this.setState(prevState => {
-      const current = prevState.tileState[row.id]
-      return {
-        tileState: {
-          ...prevState.tileState,
-          [row.id]: { dismissed: false, visualDeg: nearestEquivalentAngle(0, current.visualDeg) },
-        },
-      }
-    })
+  // Double-click opens the large-preview modal, per the user's own request
+  // (2026-12-14) to replace the old "jump to the proposed correction"
+  // behavior - this just shows the SAME image, at the SAME rotation
+  // already staged for this tile (whatever the reviewer last set it to,
+  // defaulting to the original-orientation presumption same as the grid),
+  // just bigger. No state change of its own - the rotation itself is still
+  // only ever changed by handleCycleDirection, which handleKeyDown already
+  // routes to this id while the modal is open.
+  openRotationModal(id) {
+    this.setState({ modalOpenForId: id })
+  }
+
+  closeRotationModal() {
+    this.setState({ modalOpenForId: null })
   }
 
   computeGridRows() {
@@ -528,8 +536,8 @@ class RotationReviewTool extends React.Component {
       >
         <div
           className='rotationReviewPreviewWrap'
-          onDoubleClick={() => this.handleViewProposed(row)}
-          title='Double-click to see the proposed correction'
+          onDoubleClick={() => this.openRotationModal(row.id)}
+          title='Double-click to view larger'
         >
           <img
             className='rotationReviewPreviewImg'
@@ -616,6 +624,66 @@ class RotationReviewTool extends React.Component {
     )
   }
 
+  // Large-preview modal opened by double-clicking a tile (openRotationModal).
+  // Shows the exact same image/rotation as the tile behind it, just bigger -
+  // reads straight off the same tileState entry the grid tile itself uses,
+  // so handleKeyDown's rotate hotkeys (routed here while a modal is open -
+  // see its own comment) visibly rotate both at once with no separate sync
+  // step. Rotate buttons here call the exact same handleCycleDirection the
+  // grid tile's own buttons do, for mouse users who'd rather not reach for
+  // the keyboard.
+  renderRotationModal() {
+    const id = this.state.modalOpenForId
+    if (id == null) return null
+    const row = this.state.rows.find(r => r.id === id)
+    const t = this.state.tileState[id]
+    if (!row || !t) return null
+
+    const direction = currentDirection(row, t.visualDeg)
+    const adjustmentDeg = t.dismissed ? 0 : t.visualDeg
+    const busy = !!this.state.rowBusy[id]
+
+    return (
+      <Modal
+        isOpen={true}
+        onRequestClose={this.closeRotationModal}
+        contentLabel="Rotation preview"
+        className="Modal"
+        overlayClassName="Overlay"
+        shouldCloseOnOverlayClick={true}
+      >
+        <img
+          src={`${row.preview_url}&height=1400`}
+          alt={row.filename}
+          className='modalImage'
+          style={adjustmentDeg ? { transform: `rotate(${adjustmentDeg}deg)` } : undefined}
+        />
+        <div className='rotationReviewChipRow rotationReviewModalChipRow'>
+          <button
+            className='rotationReviewRotateBtn'
+            disabled={t.dismissed || busy}
+            title='Rotate further counter-clockwise (Left/A)'
+            onClick={() => this.handleCycleDirection(id, true)}
+          >&#8634;</button>
+          <span className={'rotationReviewChip' + (!t.dismissed && direction !== 'none' ? ' rotationReviewChipFlagged' : '')}>
+            {t.dismissed ? 'Not rotated' : directionLabel(direction)}
+          </span>
+          <button
+            className='rotationReviewRotateBtn'
+            disabled={t.dismissed || busy}
+            title='Rotate further clockwise (Right/D)'
+            onClick={() => this.handleCycleDirection(id, false)}
+          >&#8635;</button>
+        </div>
+        <div className='modalHotkeyHint'>
+          <span><kbd>&#8592;</kbd>/<kbd>A</kbd> rotate CCW</span>
+          <span><kbd>&#8594;</kbd>/<kbd>D</kbd> rotate CW</span>
+          <span><kbd>Esc</kbd> close</span>
+        </div>
+      </Modal>
+    )
+  }
+
   render() {
     if (this.state.loading) return <p>Loading flagged images&hellip;</p>
     if (this.state.loadError) {
@@ -639,8 +707,9 @@ class RotationReviewTool extends React.Component {
           Only touch the arrows (which cycle through all four orientations, highlighted
           when a rotation is selected) for the ones that actually look wrong to the eye,
           then hit "Confirm row" to commit that row and everything above it, same as
-          confirming a row of unlabeled faces. Double-click a preview to see what the
-          backend actually proposed. There's no undo once committed.
+          confirming a row of unlabeled faces. Double-click a preview to view it larger -
+          Left/Right (or A/D) rotate further there too, same as hovering a tile.
+          There's no undo once committed.
         </p>
 
         <div className='rotationReviewHeadline'>
@@ -671,6 +740,8 @@ class RotationReviewTool extends React.Component {
             {this.state.loadMoreError && <p className='rotationReviewRowError'>{this.state.loadMoreError}</p>}
           </div>
         )}
+
+        {this.renderRotationModal()}
       </div>
     )
   }

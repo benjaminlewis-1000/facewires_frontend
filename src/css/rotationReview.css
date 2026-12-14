@@ -146,6 +146,29 @@
   text-align: center;
 }
 
+/* Large-preview modal's own rotate-buttons/chip row (rotationReviewTool.jsx's
+   renderRotationModal) - same flex row as .rotationReviewChipRow, but
+   pinned above imageModal.css's .modalHotkeyHint (both absolutely
+   positioned against .Modal, same bottom-center convention every other
+   modal hotkey hint in this app uses) rather than sitting in normal flow
+   under a 220px-wide tile image. */
+.rotationReviewModalChipRow{
+  position: absolute;
+  bottom: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  background-color: rgba(255, 255, 255, 0.9);
+  border: 1px solid #197d9c;
+  border-radius: 20px;
+  padding: 6px 14px;
+  z-index: 101;
+}
+
+.rotationReviewModalChipRow .rotationReviewChip{
+  font-size: 14px;
+  min-width: 140px;
+}
+
 .rotationReviewTileFooter{
   display: flex;
   align-items: center;
