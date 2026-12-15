@@ -153,6 +153,20 @@ class GeocodeReviewTool extends React.Component {
     this.runAction(row, { action: 'correct', metro_name_correction: correction })
   }
 
+  // "Just use the precise reverse-geocoded city itself as the metro" -
+  // per the user's own request, 2026-12-15 - for when the algorithm's
+  // nearest-metro guess (e.g. "Seattle") isn't actually what should be
+  // shown and the precise locality (e.g. "Bothell") is the right answer
+  // on its own, rather than either accepting the guess or typing in some
+  // third place name via Save correction. Backend
+  // (api/geocode_views.py's GeocodeReviewActionView) returns the same
+  // {metro_name, metro_state, metro_distance_km} response shape as
+  // 'correct', so runAction's existing non-'validate' success branch
+  // already handles this with no changes needed there.
+  handleUseLocality(row) {
+    this.runAction(row, { action: 'use_locality' })
+  }
+
   renderRow(row) {
     const key = rowKey(row)
     const editValue = this.state.editText[key] ?? row.metro_name
@@ -161,6 +175,11 @@ class GeocodeReviewTool extends React.Component {
     const suggestions = this.state.suggestions[key] || []
     const changed = editValue.trim() !== row.metro_name && editValue.trim().length > 0
     const datalistId = `geocode-suggestions-${key}`
+    // Only worth offering when there's a real, precise locality to fall
+    // back to (not null, not the offline approximate-fallback guess -
+    // see locality_is_approximate's own comment elsewhere in this file)
+    // and it isn't already what's showing as the metro.
+    const canUseLocality = row.locality && !row.locality_is_approximate && row.locality !== row.metro_name
 
     return (
       <tr key={key} className={row.metro_validated ? 'geocodeRowValidated' : undefined}>
@@ -202,6 +221,11 @@ class GeocodeReviewTool extends React.Component {
           <button disabled={busy || !changed} onClick={() => this.handleCorrect(row)}>
             Save correction
           </button>
+          {canUseLocality && (
+            <button disabled={busy} onClick={() => this.handleUseLocality(row)}>
+              Use {row.locality} instead
+            </button>
+          )}
           {error && <div className='geocodeRowError'>{error}</div>}
         </td>
       </tr>
