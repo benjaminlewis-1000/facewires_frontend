@@ -130,6 +130,12 @@ class RotationReviewTool extends React.Component {
     this.state = {
       rows: [],
       count: 0,
+      // Cursor for the next page, echoed back verbatim as `after` - null
+      // once the backend says there's nothing left (see fetchMore). Replaces
+      // the old offset-based paging entirely: offset is no longer read by
+      // the backend at all, and rows.length can't stand in for it either
+      // (see fetchMore's own comment on why).
+      nextAfter: null,
       loading: true,
       loadError: null,
       loadingMore: false,
@@ -167,9 +173,13 @@ class RotationReviewTool extends React.Component {
     // One shuffle seed per mount, sent on every fetch (initial and more) so
     // the backend's per-id shuffle key stays fixed for the whole session -
     // see rotation_review_views.py's RotationReviewListView docstring for
-    // why that's required for offset-based paging to stay correct as rows
-    // leave the FLAGGED queryset mid-session. A fresh seed next time this
-    // tool mounts gives a newly-shuffled order, which is the point.
+    // why that's required for cursor-based paging to stay correct as rows
+    // leave the FLAGGED queryset mid-session (this is the actual fix for
+    // the duplicate-image bug - a stable seed plus the opaque `after`
+    // cursor below, instead of a numeric offset that drifts whenever the
+    // underlying shuffled order shifts between page fetches). A fresh seed
+    // next time this tool mounts gives a newly-shuffled order, which is the
+    // point.
     this.shuffleSeed = Math.random().toString(36).slice(2)
     this.fetchInitial = this.fetchInitial.bind(this)
     this.fetchMore = this.fetchMore.bind(this)
@@ -291,7 +301,7 @@ class RotationReviewTool extends React.Component {
       // before any real width was known) - top up immediately rather than
       // leaving the reviewer with only 1-2 rows until they confirm enough
       // to trigger fetchMore some other way.
-      if (!this.state.loadingMore && this.state.rows.length < this.pageSize() && this.state.rows.length < this.state.count) {
+      if (!this.state.loadingMore && this.state.rows.length < this.pageSize() && this.state.nextAfter != null) {
         this.fetchMore()
       }
     })
@@ -299,7 +309,7 @@ class RotationReviewTool extends React.Component {
 
   fetchInitial() {
     this.setState({ loading: true, loadError: null })
-    withRetry(() => axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&offset=0&seed=${this.shuffleSeed}`))
+    withRetry(() => axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&seed=${this.shuffleSeed}`))
       .then(response => {
         const tileState = {}
         response.data.results.forEach(row => {
@@ -308,6 +318,7 @@ class RotationReviewTool extends React.Component {
         this.setState({
           rows: response.data.results,
           count: response.data.count,
+          nextAfter: response.data.next_after,
           loading: false,
           tileState,
           rowRejectReason: {},
@@ -321,21 +332,21 @@ class RotationReviewTool extends React.Component {
   }
 
   // Infinite-scroll continuation, same streamed-page-appending shape as
-  // ImageScreen's large face galleries. The offset passed here is
-  // deliberately this.state.rows.length, NOT a running "total ever
-  // fetched" counter: rows only ever shrinks via a successful confirm/
-  // dismiss (which also removes that image from the backend's live
-  // FLAGGED list immediately), so the backend's current FLAGGED order,
-  // from this session's own point of view, always has exactly
-  // rows.length already-seen images ahead of whatever comes next -
-  // regardless of how many of those we've since resolved. Using a
-  // separate "total fetched" counter instead would drift the moment any
-  // row action resolves something before the next page loads.
+  // ImageScreen's large face galleries. Pages via the opaque `next_after`
+  // cursor the backend handed back with the previous page, not an offset -
+  // offset is no longer read by the backend at all, and it was never safe
+  // to reconstruct from rows.length anyway: rows only shrinks via a
+  // successful confirm/dismiss, so a numeric offset computed from it would
+  // skip or repeat images the moment the backend's own shuffled order (tied
+  // to shuffleSeed) shifted between page fetches as new images got flagged
+  // in the background - that mismatch was the actual cause of the reported
+  // duplicate-image bug. Nothing here recomputes or guesses the cursor;
+  // it's just echoed back verbatim.
   fetchMore() {
-    if (this.state.loadingMore || this.state.rows.length >= this.state.count) return
+    if (this.state.loadingMore || this.state.nextAfter == null) return
     this.setState({ loadingMore: true, loadMoreError: null })
-    const offset = this.state.rows.length
-    axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&offset=${offset}&seed=${this.shuffleSeed}`)
+    const after = this.state.nextAfter
+    axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&seed=${this.shuffleSeed}&after=${encodeURIComponent(after)}`)
       .then(response => {
         this.setState(prevState => {
           const tileState = { ...prevState.tileState }
@@ -345,6 +356,7 @@ class RotationReviewTool extends React.Component {
           return {
             rows: [...prevState.rows, ...response.data.results],
             count: response.data.count,
+            nextAfter: response.data.next_after,
             tileState,
             loadingMore: false,
           }
