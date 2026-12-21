@@ -51,7 +51,7 @@ const ROWS_TO_BUFFER = 6
 // mirrors the snap-to-nearest-90 the backend itself applies when it renders
 // preview_url, so the default direction we preselect actually matches what
 // the reviewer is looking at.
-function snapToDirection(degrees) {
+export function snapToDirection(degrees) {
   const normalized = ((degrees % 360) + 360) % 360
   const candidates = [{ angle: 90, direction: 'cw' }, { angle: 180, direction: '180' }, { angle: 270, direction: 'ccw' }]
   let best = candidates[0]
@@ -77,7 +77,7 @@ function snapToDirection(degrees) {
 // this function previously had cw/ccw's CSS-equivalent values swapped with
 // each other, and defaultAngle/currentDirection below compose directly
 // off this.
-function directionToAngle(direction) {
+export function directionToAngle(direction) {
   return direction === 'cw' ? -90 : direction === 'ccw' ? 90 : direction === 'none' ? 0 : 180
 }
 
@@ -86,14 +86,14 @@ function directionToAngle(direction) {
 // rotation back out to the image's true original orientation.
 // -defaultAngle(row) is what a tile's visualDeg starts at on every fetch
 // (see fetchInitial/fetchMore) - the "presume original is correct" default.
-function defaultAngle(row) {
+export function defaultAngle(row) {
   return directionToAngle(snapToDirection(row.proposed_rotation_degrees))
 }
 
 // Inverse of directionToAngle - snaps a raw (possibly-huge, possibly-
 // negative - see visualDeg below) absolute angle back to whichever of the
 // 4 selectable directions it's closest to, mod 360.
-function angleToDirection(angle) {
+export function angleToDirection(angle) {
   const normalized = ((angle % 360) + 360) % 360
   const directions = ['cw', '180', 'ccw', 'none']
   let best = null
@@ -109,7 +109,7 @@ function angleToDirection(angle) {
 // A tile's currently-selected direction, derived from its visualDeg rather
 // than stored separately - one source of truth instead of two fields that
 // could drift out of sync with each other.
-function currentDirection(row, visualDeg) {
+export function currentDirection(row, visualDeg) {
   return angleToDirection(defaultAngle(row) + visualDeg)
 }
 
@@ -120,7 +120,7 @@ function currentDirection(row, visualDeg) {
 // place that distinction matters - the label text shown on screen - so
 // it's inverted here only; the string actually sent to the backend
 // (currentDirection's return value) is untouched.
-function directionLabel(direction) {
+export function directionLabel(direction) {
   return direction === 'cw' ? 'Counter-clockwise' : direction === 'ccw' ? 'Clockwise' : direction === 'none' ? 'Original orientation' : '180°'
 }
 

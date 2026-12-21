@@ -20,9 +20,13 @@ don't edit/write files autonomously. This applies to any code change, not just g
 npm start      # Vite dev server on port 3000 (also used inside Docker via docker-compose)
 npm run build  # Vite production build
 npm run serve  # Preview the production build
+npm test       # Vitest, single run (jsdom + React Testing Library)
+npm run test:watch
 ```
 
-There is no test suite and no lint script configured — don't invent commands that aren't in `package.json`.
+**Tests (added 2026-12-20):** Vitest, configured in `vite.config.js`'s `test` block. Tests live next to their source as `src/**/*.test.{js,jsx}`; shared setup is in `src/test/setup.js`. API calls are faked with `src/test/mockApi.js` (axios-mock-adapter on the shared `axiosInstance`), so no test hits the real backend. Run them inside the dev container, since the host `node_modules` is root-owned and stale: `docker exec picasa_frontend_dev sh -c 'cd /app && npm test'`. **`Dockerfile.prod` runs `npm test` before `npm run build`, so a failing test blocks a prod deploy.** Every bug fix should come with a regression test. No lint script is configured; don't invent commands that aren't in `package.json`.
+
+Open audit findings are tracked in `AUDIT.md` (local-only, git-excluded via `.git/info/exclude`; never commit it).
 
 The repo also ships a legacy `webpack.config.js` / babel setup. It is not wired into any npm script and is
 not part of the current build; Vite (`vite.config.js`) is the real build tool. Treat webpack config as

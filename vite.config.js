@@ -25,4 +25,18 @@ export default defineConfig({
     // listed here in case that ever changes.
     allowedHosts: ['facewire_dev.exploretheworld.tech', 'facewire.exploretheworld.tech'],
   },
+  // Vitest (npm test). jsdom stands in for the browser; API calls are
+  // faked per-test with axios-mock-adapter on the shared axiosInstance, so
+  // no test ever reaches the real backend. Dockerfile.prod runs this before
+  // building, so a failing test blocks a prod deploy.
+  test: {
+    environment: 'jsdom',
+    setupFiles: ['./src/test/setup.js'],
+    include: ['src/**/*.test.{js,jsx}'],
+    restoreMocks: true,
+    // The app logs heavily via console.log (AUDIT.md E5) - drop those so
+    // test output stays readable, but keep console.warn/error (React
+    // warnings, real failures).
+    onConsoleLog: (_log, type) => (type === 'stdout' ? false : undefined),
+  },
 });
