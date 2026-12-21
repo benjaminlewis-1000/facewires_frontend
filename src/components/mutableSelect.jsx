@@ -263,6 +263,15 @@ extraSourceDeltas(ids){
   return [{ id: this.props.ignore_person_id, num_review_flagged: -n, num_review_flagged_video: -video, num_review_flagged_image: -image }]
 }
 
+// Stopgap for AUDIT.md H1: undo re-assigns faces to priorPersonId, which
+// only restores the original state for faces taken off the Unassigned tab.
+// From anywhere else it confirms a merely-suggested face to that person,
+// declares a .ignore candidate to .ignore, or un-verifies a verified face
+// (django_picasa_dev's test_undo_reversals.py) - so those aren't recorded.
+undoRestoresPriorState(){
+  return !this.props.ignore_tab && this.props.current_person_id === this.props.unassigned_person_id
+}
+
 // Assign a single face to targetId, independent of the primary
 // face_to_new_person/assign_face_to_person call above. Used for the rest
 // of a bulk selection once the target person id is known.
@@ -302,7 +311,7 @@ assignPerson(inputName, api_key, personExists){
           // explicitly, now that its real id is known.
           restSelected.forEach(faceId => this.confirmFace(faceId, new_id))
 
-          this.props.onRecordUndo && this.props.onRecordUndo({
+          this.props.onRecordUndo && this.undoRestoresPriorState() && this.props.onRecordUndo({
             kind: 'assign_to_person',
             label: `Sent ${n} face${n === 1 ? '' : 's'} to ${inputName}`,
             faceIds: uniq_selected,
@@ -325,7 +334,7 @@ assignPerson(inputName, api_key, personExists){
       { id: api_key, num_faces: n, num_unverified_faces: n }
     ]
     this.props.updatePersonCounts && this.props.updatePersonCounts(forwardDeltas)
-    this.props.onRecordUndo && this.props.onRecordUndo({
+    this.props.onRecordUndo && this.undoRestoresPriorState() && this.props.onRecordUndo({
       kind: 'assign_to_person',
       label: `Sent ${n} face${n === 1 ? '' : 's'} to ${inputName}`,
       faceIds: uniq_selected,

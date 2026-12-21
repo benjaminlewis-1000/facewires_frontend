@@ -21,6 +21,11 @@ const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
 const MODAL_PREFETCH_AHEAD = 10
 const MODAL_PREFETCH_BEHIND = 2
 
+// Bulk actions recorded on PicasaScreen's undo stack - deliberately empty
+// until undo restores real snapshots (stopgap for AUDIT.md H1; see
+// runBulkOperation). Exported for tests.
+export const UNDOABLE_BULK_ACTIONS = new Set()
+
 // "December 20, 2012", no time component - pulled straight from the
 // ISO date string's own YYYY-MM-DD prefix rather than through a JS Date
 // object, deliberately: Date parsing + toLocaleDateString would convert
@@ -1421,20 +1426,12 @@ class Gallery extends React.Component{
       this.props.updatePersonCounts(deltas)
     }
 
-    // 'close_unassigned' and 'confirm_proposed' are recorded for undo/redo
-    // (see CLAUDE.md / picasaScreen.jsx's undo stack) - 'close_assigned'
-    // and 'close_ignored' are themselves used as the *reverse* calls for
-    // these, not recorded as undoable actions in their own right.
-    // 'confirm_proposed' used to be excluded here: its reverse,
-    // 'close_assigned', had a live backend bug where undoing a confirm
-    // looked like it worked locally but the face never actually moved
-    // back server-side (reject_association() asserted the face was still
-    // a poss_identN candidate, which a just-confirmed/already-declared
-    // face never is). That bug is now fixed and deployed (bulk_thread()
-    // branches on possible-vs-declared) - re-enabled per the user.
-    // 'verify_face' still has no trustworthy reverse (no un-verify
-    // endpoint exists at all yet), so it stays out.
-    if (this.props.onRecordUndo && (action_type === 'close_unassigned' || action_type === 'confirm_proposed')){
+    // Undo is disabled for every bulk action until the snapshot-based
+    // redesign lands (AUDIT.md H1). The old reverse calls weren't inverses:
+    // undoing 'close_unassigned' sent faces to .realignore, and undoing
+    // 'confirm_proposed' wiped their suggestions and permanently rejected
+    // the person - proven by django_picasa_dev's test_undo_reversals.py.
+    if (this.props.onRecordUndo && UNDOABLE_BULK_ACTIONS.has(action_type)){
       const n = faceIds.length
       const label = action_type === 'close_unassigned'
         ? `Sent ${n} face${n === 1 ? '' : 's'} to ignore`

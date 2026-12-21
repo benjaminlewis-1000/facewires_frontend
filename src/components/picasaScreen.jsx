@@ -93,7 +93,7 @@ const COUNT_FIELDS = ['num_faces', 'num_possibilities', 'num_possibilities_video
 // (rather than recomputing deltas from current state at undo/redo time)
 // is what lets undo/redo work regardless of whether the Gallery instance
 // that originally fired the action is even still mounted.
-function negateDeltas(deltas){
+export function negateDeltas(deltas){
   return deltas.map(delta => {
     const negated = { id: delta.id }
     for (const field of COUNT_FIELDS){
