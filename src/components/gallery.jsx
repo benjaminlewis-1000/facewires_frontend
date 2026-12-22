@@ -164,6 +164,36 @@ function GalleryRow({ index, style, ariaAttributes, rows, columnCount, tileSize,
   )
 }
 
+// Which row-action button (if any) a gallery with these props shows -
+// see Gallery.getRowButtonMode.
+function rowButtonModeFor(props){
+  // Folder tiles are whole photos (ImageFile ids), not faces - Confirm
+  // row/Verify row both fire face-specific bulk operations
+  // (confirm_proposed/verify_face) that would silently misapply to
+  // whatever unrelated Face row happens to share that numeric id. The
+  // unlabeled/only_unverified toggle state is People-tab UI that simply
+  // doesn't get reset on tab switch, so this can't be relied on alone.
+  if (props.tab === 'Folders') return null
+  if (props.current_person_id === props.unassigned_person_id) return null
+  // "Verify row" targets whatever face_id sits at the row's end via
+  // handleRowAction's own visible-list walk - in cluster mode that
+  // list can contain 'clusterRepresentative' entries (see
+  // getGridDisplayItems), and using that single representative id as
+  // "the face to verify" would silently verify only it, not the whole
+  // cluster it stands in for. V (advanceToNextCluster) is cluster
+  // mode's own dedicated batch-verify path, so just hide this button
+  // there instead of teaching it to expand representatives too.
+  if (props.groupByCluster) return null
+  if (props.unlabeled) return 'confirm'
+  // The ".ignore" "Flagged & unverified" row (reviewFlaggedUnverifiedOnly)
+  // is a sub-view of only_unverified (mutually exclusive with unlabeled -
+  // see picasaScreen.jsx's setToggle), showing already-declared,
+  // unverified faces - exactly what 'verify' already targets, so no
+  // special-casing needed here.
+  if (props.only_unverified) return 'verify'
+  return null
+}
+
 class Gallery extends React.Component{
 
   // Builds the {value, text, api_key, num_images} option list MutableSelect
@@ -252,16 +282,17 @@ class Gallery extends React.Component{
       imgsSelected: [],
       hidden: [],
       peopleOptions: this.buildPeopleOptions(this.props.people),
-      lastClicked: -1,
+      // Shift-click anchor - a face id (see singleClick), null when unset.
+      lastClickedId: null,
       itemsVersion: 0,
       errorMessage: null,
       modalOpen: false,
       modalURL: "https://cdn.pixabay.com/photo/2016/05/24/16/48/mountains-1412683__340.png",
-      // Position of the currently-open modal image within this.itemsRef -
-      // lets the modal page back/forward through the folder without
-      // closing (Folders tab only - see showAdjacentModalImage/render).
-      // -1 means "nothing open"/not applicable.
-      modalItemIndex: -1,
+      // The face (or, on Folders, image) id the viewer is showing; null when
+      // closed. Deliberately the id, not its itemsRef position - see
+      // modalIndex() for why (AUDIT.md M4). Paging and hotkeys work out the
+      // position from this each time.
+      modalFaceId: null,
       // How many tiles fit per row at the gallery's current width - kept
       // in state (rather than just an instance field) because it drives
       // the row layout, so a change needs to trigger a re-render. Refined
@@ -562,31 +593,7 @@ class Gallery extends React.Component{
   // whether a button's width needs to be reserved in the per-row column
   // count). See render() below for why the Unassigned tab is excluded.
   getRowButtonMode(){
-    // Folder tiles are whole photos (ImageFile ids), not faces - Confirm
-    // row/Verify row both fire face-specific bulk operations
-    // (confirm_proposed/verify_face) that would silently misapply to
-    // whatever unrelated Face row happens to share that numeric id. The
-    // unlabeled/only_unverified toggle state is People-tab UI that simply
-    // doesn't get reset on tab switch, so this can't be relied on alone.
-    if (this.props.tab === 'Folders') return null
-    if (this.props.current_person_id === this.props.unassigned_person_id) return null
-    // "Verify row" targets whatever face_id sits at the row's end via
-    // handleRowAction's own visible-list walk - in cluster mode that
-    // list can contain 'clusterRepresentative' entries (see
-    // getGridDisplayItems), and using that single representative id as
-    // "the face to verify" would silently verify only it, not the whole
-    // cluster it stands in for. V (advanceToNextCluster) is cluster
-    // mode's own dedicated batch-verify path, so just hide this button
-    // there instead of teaching it to expand representatives too.
-    if (this.props.groupByCluster) return null
-    if (this.props.unlabeled) return 'confirm'
-    // The ".ignore" "Flagged & unverified" row (reviewFlaggedUnverifiedOnly)
-    // is a sub-view of only_unverified (mutually exclusive with unlabeled -
-    // see picasaScreen.jsx's setToggle), showing already-declared,
-    // unverified faces - exactly what 'verify' already targets, so no
-    // special-casing needed here.
-    if (this.props.only_unverified) return 'verify'
-    return null
+    return rowButtonModeFor(this.props)
   }
 
   // react-window's List reports its own rendered width/height here
@@ -596,6 +603,10 @@ class Gallery extends React.Component{
   // synchronously up front (readSizeVars) and only the container's width
   // still needs to come from the live DOM.
   handleListResize({ width }){
+    // Remembered so a change in whether a row button exists (e.g. toggling
+    // "Group by cluster", which hides "Verify row") can recompute the column
+    // count without waiting for a real resize - see componentDidUpdate.
+    this._lastListWidth = width
     const reserved = this.getRowButtonMode() ? this.rowButtonWidth : 0
     const columns = Math.max(1, Math.floor((width - reserved) / this.tileSize))
     if (columns !== this.state.columnCount){
@@ -724,8 +735,8 @@ class Gallery extends React.Component{
         }
         if (key === 'x'){
           event.preventDefault()
-          if (this.state.modalItemIndex < 0) return
-          const [, faceId] = this.itemsRef[this.state.modalItemIndex]
+          const faceId = this.state.modalFaceId
+          if (faceId === null) return
           this.resolveModalFace(this.xHotkeyAction(faceId))
           return
         }
@@ -897,6 +908,14 @@ class Gallery extends React.Component{
 
 
   componentDidUpdate(prevProps, prevState, snapshot){
+    // The row button's column is reserved in columnCount, which is otherwise
+    // only recomputed on a resize (AUDIT.md L13). Toggling "Group by
+    // cluster" adds/removes the button without one, which used to leave a
+    // wasted column or push the button past the edge.
+    if (this._lastListWidth !== undefined && !rowButtonModeFor(prevProps) !== !rowButtonModeFor(this.props)){
+      this.handleListResize({ width: this._lastListWidth })
+    }
+
     if (prevProps.img_ids !== this.props.img_ids ||
         prevProps.poss_ids !== this.props.poss_ids ||
         prevProps.ignore_review_ids !== this.props.ignore_review_ids ||
@@ -962,67 +981,52 @@ class Gallery extends React.Component{
     this.setState({ expandedClusterId: null, clusterSelected: [] })
   }
 
-  singleClick(event, face_id, index){
-    console.log(face_id)
+  // The faces the main grid is showing right now, in on-screen order - what
+  // a shift-click range is taken over (AUDIT.md M3). In "Group by cluster"
+  // mode that leaves out collapsed clusters' members (each cluster is one
+  // "×N" stand-in tile, which isn't selectable) and the open cluster's
+  // members (shown in their own section above the grid). It used to be the
+  // full itemsRef in fetch order, so a shift-click between two singleton
+  // tiles swept in every hidden cluster member that happened to sit between
+  // them - and V then verified faces nobody had looked at.
+  selectableDisplayIds(){
+    if (this.props.groupByCluster){
+      return this.getGridDisplayItems()
+        .filter(([, , type]) => type !== 'clusterRepresentative')
+        .map(([, id]) => id)
+    }
+    return this.computeVisibleRows().visible.map(([, id]) => id)
+  }
 
-    // Must match buildItems' combined_list ordering exactly (img_ids +
-    // poss_ids + ignore_review_ids) - shift-click range-select indexes
-    // into this by the same `index` itemsRef assigns, so a tile in the
-    // ignore-review section would resolve to undefined here otherwise.
-    var idxToIdMap = this.props.img_ids.concat(this.props.poss_ids).concat(this.props.ignore_review_ids || [])
-
-    var indexIfInList = this.state.imgsSelected.indexOf(face_id)
-    // console.log(indexIfInList)
-
-    var imagesSelected = this.state.imgsSelected
-    console.log(this.state.lastClicked, index)
-
-    var startIdx = -1
+  // The shift-click anchor is a face id, not a list position - positions
+  // shift when a background page of faces arrives (AUDIT.md M4). If the
+  // anchor face isn't on screen any more (actioned, or now collapsed into a
+  // cluster), a shift-click starts a fresh selection at the clicked face,
+  // the same as a first shift-click does.
+  singleClick(event, face_id){
+    let imagesSelected = this.state.imgsSelected
     if (event.shiftKey){
-      if (this.state.lastClicked === -1){
-        startIdx = index
-        this.setState({lastClicked: index})
+      const shown = this.selectableDisplayIds()
+      const from = this.state.lastClickedId === null ? -1 : shown.indexOf(this.state.lastClickedId)
+      const to = shown.indexOf(face_id)
+      if (from === -1 || to === -1){
+        imagesSelected = [face_id]
+        this.setState({ lastClickedId: face_id })
+      } else {
+        const [lo, hi] = from <= to ? [from, to] : [to, from]
+        imagesSelected = [...new Set(imagesSelected.concat(shown.slice(lo, hi + 1)))]
+      }
+    } else {
+      if (imagesSelected.includes(face_id)){
+        imagesSelected = imagesSelected.filter(id => id !== face_id)
+      } else if (event.ctrlKey){
+        imagesSelected = imagesSelected.concat([face_id])
+      } else {
         imagesSelected = [face_id]
       }
-      else {
-        var newlySelected = []
-        startIdx = this.state.lastClicked
-        if (index < startIdx){
-          var endIndex = startIdx
-          startIdx = index
-        }else{
-          endIndex = index
-        }
-        for (var i = startIdx; i <= endIndex; i++){
-          if (this.state.hidden.indexOf(idxToIdMap[i]) < 0){
-            newlySelected.push(idxToIdMap[i])
-          }
-          // console.log(this.state.hidden.indexOf(idxToIdMap[i]) >= 0)
-          // console.log(idxToIdMap[i])
-          // console.log(this.state.hidden)
-        }
-        console.log(newlySelected)
-        imagesSelected = imagesSelected.concat(newlySelected)
-      }
-    }else{
-
-      if (indexIfInList >= 0){
-        imagesSelected.splice(indexIfInList, 1)
-      }else{
-        // console.log("Not in list", this.state.imgsSelected)
-        if (event.ctrlKey) {
-          imagesSelected = imagesSelected.concat([face_id])
-          // this.setState({imgsSelected: this.state.imgsSelected.concat([face_id])})
-        }else{
-          imagesSelected =  [face_id]
-          // this.setState({imgsSelected:})
-        }
-      }
-
-      this.setState({lastClicked: index})
+      this.setState({ lastClickedId: face_id })
     }
-        // this.setState({imgsSelected: newState})
-    this.setState({imgsSelected: imagesSelected})
+    this.setState({ imgsSelected: imagesSelected })
     return imagesSelected
   }
 
@@ -1037,7 +1041,7 @@ class Gallery extends React.Component{
 
   unselectAll(){
     this.setState({imgsSelected: []})
-    this.setState({lastClicked: -1})
+    this.setState({lastClickedId: null})
   }
 
   // Hover tracking for the additional hover-aware hotkey path (see
@@ -1694,7 +1698,7 @@ class Gallery extends React.Component{
     event.preventDefault()
     this.unselectAll()
     const newIndex = this.itemsRef.findIndex(([, id]) => id === face_id)
-    this.setState({ modalItemIndex: newIndex })
+    this.setState({ modalFaceId: face_id })
     this.loadModalImage(face_id)
     this.fetchModalMeta(face_id)
     this.prefetchModalWindow(newIndex)
@@ -1800,6 +1804,19 @@ class Gallery extends React.Component{
   }
 
 
+  // Where the open viewer's face currently sits in itemsRef, or -1. Looked
+  // up fresh every time rather than stored (AUDIT.md M4): itemsRef is
+  // rebuilt - and every later position shifts - whenever a background page
+  // arrives for an earlier group (confirmed faces stream in ahead of
+  // suggestions, suggestions ahead of ignore-review). A stored position
+  // then pointed at a different face than the one on screen, and C/X/Q/V/R
+  // acted on that one instead.
+  modalIndex(){
+    if (this.state.modalFaceId === null) return -1
+    const idx = this._idToIndex[this.state.modalFaceId]
+    return idx === undefined ? -1 : idx
+  }
+
  toggleModal() {
     // Reset unconditionally - covers both closing (overlay click, Escape
     // via react-modal's own onRequestClose) leaving a stray
@@ -1891,10 +1908,12 @@ class Gallery extends React.Component{
   // hidden/selection concept to account for, unlike the People tab), so
   // walking it directly by index is enough.
   showAdjacentModalImage(delta){
-    const newIndex = this.state.modalItemIndex + delta
+    const current = this.modalIndex()
+    if (current < 0) return
+    const newIndex = current + delta
     if (newIndex < 0 || newIndex >= this.itemsRef.length) return
     const [, id] = this.itemsRef[newIndex]
-    this.setState({ modalItemIndex: newIndex })
+    this.setState({ modalFaceId: id })
     this.loadModalImage(id)
     this.fetchModalMeta(id)
     this.prefetchModalWindow(newIndex)
@@ -1916,7 +1935,7 @@ class Gallery extends React.Component{
     if (this.props.unlabeled || this.props.only_unverified){
       this.advanceModalAfterResolve()
     }else{
-      this.setState({ modalOpen: false, modalItemIndex: -1, modalSendToOtherPerson: false })
+      this.setState({ modalOpen: false, modalFaceId: null, modalSendToOtherPerson: false })
     }
   }
 
@@ -1935,11 +1954,13 @@ class Gallery extends React.Component{
   // in _handleKeyDown, which just no-ops at the ends the same way
   // Folders' own paging already does).
   pageModalSkippingHidden(delta){
-    let idx = this.state.modalItemIndex + delta
+    const current = this.modalIndex()
+    if (current < 0) return false
+    let idx = current + delta
     while (idx >= 0 && idx < this.itemsRef.length){
       const [, faceId] = this.itemsRef[idx]
       if (this.state.hidden.indexOf(faceId) === -1){
-        this.setState({ modalItemIndex: idx, modalSendToOtherPerson: false })
+        this.setState({ modalFaceId: faceId, modalSendToOtherPerson: false })
         this.loadModalImage(faceId)
         this.fetchModalMeta(faceId)
         this.prefetchModalWindow(idx)
@@ -1956,7 +1977,7 @@ class Gallery extends React.Component{
   // the grid would.
   advanceModalAfterResolve(){
     if (!this.pageModalSkippingHidden(1)){
-      this.setState({ modalOpen: false, modalItemIndex: -1, modalSendToOtherPerson: false })
+      this.setState({ modalOpen: false, modalFaceId: null, modalSendToOtherPerson: false })
     }
   }
 
@@ -1975,8 +1996,8 @@ class Gallery extends React.Component{
   }
 
   resolveModalFace(actionType){
-    if (this.state.modalItemIndex < 0) return
-    const [, faceId] = this.itemsRef[this.state.modalItemIndex]
+    const faceId = this.state.modalFaceId
+    if (faceId === null) return
     this.api_action(actionType, faceId)
     this.closeOrAdvanceModal()
   }
@@ -1986,7 +2007,7 @@ class Gallery extends React.Component{
   // startExpanded so it's immediately focused/typeable, same as the R
   // hotkey already does for a grid tile via startSendToOtherPerson below.
   openModalSendToOtherPerson(){
-    if (this.state.modalItemIndex < 0) return
+    if (this.state.modalFaceId === null) return
     this.setState({ modalSendToOtherPerson: true })
   }
 
@@ -2066,6 +2087,10 @@ class Gallery extends React.Component{
     // exclusive, so at most one of these is ever true. (See
     // getRowButtonMode above, also used by handleListResize.)
     const rowButtonMode = this.getRowButtonMode()
+    // ImageScreen's "Confirm from" bar only exists on the People tab's
+    // unlabeled view; the toggle itself stays on when switching to Folders
+    // (AUDIT.md L16), so gate on the tab too or Folders' grid is 34px short.
+    const hasFilterBar = this.props.unlabeled && this.props.tab === 'People'
     const rowButtonLabel = rowButtonMode === 'confirm' ? 'Confirm row' : 'Verify row'
 
     // Everything a tile needs that's the same across every row - built
@@ -2140,7 +2165,7 @@ class Gallery extends React.Component{
 
     return(
 
-      <div className={'imageScreen' + (this.props.unlabeled ? ' imageScreenWithFilterBar' : '')}>
+      <div className={'imageScreen' + (hasFilterBar ? ' imageScreenWithFilterBar' : '')}>
         {this.state.errorMessage && (
           <Message
             negative
@@ -2158,11 +2183,11 @@ class Gallery extends React.Component{
           overlayClassName="Overlay"
           shouldCloseOnOverlayClick={true}
         >
-          <ErrorBoundary label='The image viewer' key={this.state.modalItemIndex}>
+          <ErrorBoundary label='The image viewer' key={this.state.modalFaceId}>
           {this.props.tab === 'Folders' && (
             <button
               className='modalNavButton prev'
-              disabled={this.state.modalItemIndex <= 0}
+              disabled={this.modalIndex() <= 0}
               onClick={() => this.showAdjacentModalImage(-1)}
               aria-label='Previous image'
             >
@@ -2178,7 +2203,7 @@ class Gallery extends React.Component{
           {this.props.tab === 'Folders' && (
             <button
               className='modalNavButton next'
-              disabled={this.state.modalItemIndex < 0 || this.state.modalItemIndex >= this.itemsRef.length - 1}
+              disabled={this.modalIndex() < 0 || this.modalIndex() >= this.itemsRef.length - 1}
               onClick={() => this.showAdjacentModalImage(1)}
               aria-label='Next image'
             >
@@ -2186,7 +2211,7 @@ class Gallery extends React.Component{
             </button>
           )}
           {this.props.tab === 'People' && (this.props.unlabeled || this.props.only_unverified) && (
-            this.state.modalSendToOtherPerson && this.state.modalItemIndex >= 0 ? (
+            this.state.modalSendToOtherPerson && this.state.modalFaceId !== null ? (
               // R was just pressed - the same MutableSelect a grid tile's
               // R hotkey/right-click "Send to other person" mounts,
               // just hosted in the modal instead of a tile (see
@@ -2198,8 +2223,8 @@ class Gallery extends React.Component{
                 <MutableSelect
                   peopleOptions={this.state.peopleOptions}
                   get_unique_list={this.get_unique_list}
-                  face_id={this.itemsRef[this.state.modalItemIndex][1]}
-                  type={this.itemsRef[this.state.modalItemIndex][2]}
+                  face_id={this.state.modalFaceId}
+                  type={this._typeById[this.state.modalFaceId]}
                   startExpanded={true}
                   current_person_id={this.props.current_person_id}
                   unassigned_person_id={this.props.unassigned_person_id}
@@ -2234,8 +2259,8 @@ class Gallery extends React.Component{
                     X button there), "Unassign" otherwise. */}
                 {this.props.unlabeled && <span><kbd>C</kbd> Confirm</span>}
                 <span><kbd>X</kbd> {
-                  this.state.modalItemIndex >= 0 &&
-                  this.xHotkeyAction(this.itemsRef[this.state.modalItemIndex][1]) === 'flag_for_review'
+                  this.state.modalFaceId !== null &&
+                  this.xHotkeyAction(this.state.modalFaceId) === 'flag_for_review'
                     ? 'Flag' : 'Unassign'
                 }</span>
                 {this.props.unlabeled && <span><kbd>Q</kbd> Ignore</span>}
@@ -2314,7 +2339,7 @@ class Gallery extends React.Component{
         <List
           listRef={this.listRef}
           className='galleryGrid'
-          style={{ height: this.props.unlabeled
+          style={{ height: hasFilterBar
             ? 'calc(100vh - var(--screen-header-height) - var(--menu-bar-height) - var(--poss-media-filter-bar-height) - 13px)'
             : 'calc(100vh - var(--screen-header-height) - var(--menu-bar-height) - 13px)' }}
           rowComponent={GalleryRow}
