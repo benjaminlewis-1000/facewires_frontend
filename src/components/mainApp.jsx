@@ -20,6 +20,12 @@ import { bounceToLogin, captureBounceDiagnosticForLogout } from './authRedirect'
 // the tab sitting open and unattended.
 const SESSION_HEARTBEAT_INTERVAL_MS = 10 * 60 * 1000;
 
+// When the re-check on returning to the tab can't reach the server (most
+// often Wi-Fi still reconnecting after the laptop wakes), try once more
+// after this long, so a genuinely expired session is still caught soon after
+// the network is back (AUDIT.md M5).
+const VISIBILITY_RECHECK_RETRY_MS = 15 * 1000;
+
 class MainApp extends React.Component {
   constructor(props){
     super(props);
@@ -28,6 +34,10 @@ class MainApp extends React.Component {
     this.state = {
       loading: true,
       authenticated: false,
+      // The first session check couldn't reach the server and there's no
+      // csrftoken hint to render optimistically on - show a retry screen
+      // rather than bouncing to a login page that can't load either.
+      checkFailed: false,
     };
 
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
@@ -51,16 +61,16 @@ class MainApp extends React.Component {
     }
 
     isLoggedIn().then(loggedIn => {
-      if (loggedIn) {
-        this.setState({ authenticated: true, loading: false });
+      if (loggedIn === true) {
+        this.setState({ authenticated: true, loading: false, checkFailed: false });
         this.verifyAutheliaSession();
-      } else {
+      } else if (loggedIn === false) {
         bounceToLogin('mount-isLoggedIn-false');
-      }
-    }).catch(err => {
-      console.error("SSO check failed:", err);
-      if (!hasCsrfCookie) {
-        this.setState({ authenticated: false, loading: false });
+      } else if (!hasCsrfCookie) {
+        // Unknown, with nothing rendered yet. With the cookie hint the app
+        // is already showing, and PicasaScreen's own failed fetches show
+        // its "Couldn't reach the server" screen instead.
+        this.setState({ loading: false, checkFailed: true });
       }
     });
 
@@ -82,16 +92,17 @@ class MainApp extends React.Component {
   componentWillUnmount() {
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     clearInterval(this.heartbeatInterval);
+    clearTimeout(this.visibilityRetryTimer);
   }
 
-  // Silent - no loading state, no UI change on success. Only a confirmed
-  // "actually logged out" (not a network hiccup) bounces to login, same as
-  // every other isLoggedIn() call site in this file.
+  // Silent - no loading state, no UI change on success. Only a definite
+  // "logged out" (false) bounces to login; "couldn't tell" (null) waits for
+  // the next heartbeat.
   sendHeartbeat() {
     if (!this.state.authenticated) return;
     isLoggedIn().then(loggedIn => {
-      if (!loggedIn) bounceToLogin('heartbeat-check-false');
-    }).catch(() => {});
+      if (loggedIn === false) bounceToLogin('heartbeat-check-false');
+    });
   }
 
   handleVisibilityChange() {
@@ -99,12 +110,20 @@ class MainApp extends React.Component {
     // Nothing established yet to re-check if the initial mount check
     // hasn't resolved (or failed) - that flow already owns this case.
     if (!this.state.authenticated) return;
+    this.recheckSession(true);
+  }
 
+  // allowRetry: on "couldn't tell", check once more after
+  // VISIBILITY_RECHECK_RETRY_MS (and only once - a second "couldn't tell"
+  // is left to the regular heartbeat).
+  recheckSession(allowRetry) {
+    clearTimeout(this.visibilityRetryTimer);
     isLoggedIn().then(loggedIn => {
-      if (!loggedIn) bounceToLogin('visibility-recheck-false');
-    }).catch(() => {
-      // A network hiccup on this opportunistic check isn't a reason to log
-      // the user out - same reasoning as the mount-time check's own catch.
+      if (loggedIn === false) {
+        bounceToLogin('visibility-recheck-false');
+      } else if (loggedIn === null && allowRetry) {
+        this.visibilityRetryTimer = setTimeout(() => this.recheckSession(false), VISIBILITY_RECHECK_RETRY_MS);
+      }
     });
   }
 
@@ -122,13 +141,22 @@ class MainApp extends React.Component {
   }
 
   render() {
-    const { loading, authenticated } = this.state;
+    const { loading, authenticated, checkFailed } = this.state;
 
     // 1. Show a clean placeholder while the background network ping is running
     if (loading) {
       return (
         <div style={{ padding: '50px', textAlign: 'center', fontFamily: 'sans-serif', color: '#666' }}>
           Verifying secure SSO session...
+        </div>
+      );
+    }
+
+    if (checkFailed) {
+      return (
+        <div style={{ padding: '50px', textAlign: 'center', fontFamily: 'sans-serif', color: '#666' }}>
+          <p>Couldn't reach the server to check your login.</p>
+          <button onClick={() => window.location.reload()}>Retry</button>
         </div>
       );
     }

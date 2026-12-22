@@ -105,6 +105,50 @@ export function negateDeltas(deltas){
   })
 }
 
+// Sidebar order: case-insensitive by name.
+export function compareNames(a, b){
+  const nameA = a.person_name.toUpperCase()
+  const nameB = b.person_name.toUpperCase()
+  return nameA > nameB ? 1 : nameA < nameB ? -1 : 0
+}
+
+// Applies a rename and keeps the list in sidebar order (AUDIT.md L12 - the
+// sidebar never re-sorted on its own; its `myData.sort()` had no comparator,
+// so on plain objects it did nothing). Exported for tests.
+export function renamePerson(people, id, newName){
+  return people
+    .map(person => person.id === id ? { ...person, person_name: newName } : person)
+    .sort(compareNames)
+}
+
+// The slice of PicasaScreen state that makes up "what's selected" on the
+// People or Folders tab.
+const SELECTION_KEYS = ['api_id', 'api_source', 'selectedIndex',
+  'reviewFlaggedOnly', 'reviewFlaggedUnverifiedOnly', 'reviewFlaggedNoProposalOnly']
+
+function selectionOf(state){
+  return Object.fromEntries(SELECTION_KEYS.map(k => [k, state[k]]))
+}
+
+// State update for switching tabs (AUDIT.md M1). People and Folders share
+// api_id, and the Tools tab unmounts both, so each tab's selection is
+// snapshotted on the way out and restored on the way back in. A first visit
+// to Folders starts with api_id null; FolderSidebar then picks the first
+// folder. Exported for tests.
+export function tabSwitchState(prevState, tab){
+  if (tab === prevState.tab) return null
+  const next = { tab }
+  if (prevState.tab === 'People') next.peopleSelection = selectionOf(prevState)
+  if (prevState.tab === 'Folders') next.folderSelection = selectionOf(prevState)
+  if (tab === 'People' && prevState.peopleSelection){
+    Object.assign(next, prevState.peopleSelection)
+  } else if (tab === 'Folders'){
+    Object.assign(next, prevState.folderSelection ||
+      { api_id: null, api_source: undefined, selectedIndex: undefined, ...subviewFlags(null) })
+  }
+  return next
+}
+
 // Which of .ignore's subordinate sidebar views is active - 'flagged',
 // 'flaggedUnverified', 'flaggedNoProposal', or null for none. Returns all
 // three flags so they can never get out of step (AUDIT.md M2). Exported for
@@ -681,17 +725,7 @@ class PicasaScreen extends React.Component{
 
 
   compareNames(a, b) {
-    // Use toUpperCase() to ignore character casing
-    const nameA = a.person_name.toUpperCase();
-    const nameB = b.person_name.toUpperCase();
-
-    let comparison = 0;
-    if (nameA > nameB) {
-      comparison = 1;
-    } else if (nameA < nameB) {
-      comparison = -1;
-    }
-    return comparison;
+    return compareNames(a, b)
   }
 
   componentDidMount(){
@@ -980,19 +1014,35 @@ class PicasaScreen extends React.Component{
           return
         }
 
-        console.log("Getting people (names only)")
-        console.log(resp)
-
         // No longer touches the app-wide `loading` flag - see the
         // params-fetch handler above. The People tab gates on
         // names_fetched directly (renderSidebar()), independent of
         // whether folders has finished.
-        this.setState({
-          people: resp,
-          names_fetched: true,
-          api_id: resp[0].id,
-          unassigned_id: unassigned_person_id.id,
-          ignore_person_id: ignore_person_id.id,
+        //
+        // Also picks the initial selection (Unassigned) here, rather than
+        // PersonSidebar's constructor calling setSource mid-render like it
+        // used to (AUDIT.md M1) - but only if nothing's been selected yet.
+        // If the user already left for another tab, it becomes the
+        // remembered People selection instead of clobbering that tab's.
+        const unassignedSelection = {
+          api_id: unassigned_person_id.id,
+          api_source: unassigned_person_id.url,
+          selectedIndex: -100,
+          ...subviewFlags(null),
+        }
+        this.setState(prevState => {
+          const next = {
+            people: resp,
+            names_fetched: true,
+            unassigned_id: unassigned_person_id.id,
+            ignore_person_id: ignore_person_id.id,
+          }
+          if (prevState.tab === 'People'){
+            if (!prevState.api_id) Object.assign(next, unassignedSelection)
+          } else if (!prevState.peopleSelection){
+            next.peopleSelection = unassignedSelection
+          }
+          return next
         })
       }
     ).catch((error) => {
@@ -1194,8 +1244,11 @@ class PicasaScreen extends React.Component{
     window.location = "/login"
   }
 
+  // Each tab remembers its own selection (AUDIT.md M1): leaving People for
+  // Tools or Folders and coming back lands on the same person (and .ignore
+  // sub-view), and Folders on the same folder - see tabSwitchState.
   tabSelectCallback = (childData) => {
-    this.setState({tab: childData})
+    this.setState(prevState => tabSwitchState(prevState, childData))
   }
   
   setApiUrl = (childType, childUrl, childId, index) => {
@@ -1346,9 +1399,7 @@ class PicasaScreen extends React.Component{
   // name on every render, so this also fixes list ordering.
   updatePersonName(id, newName){
     this.setState(prevState => ({
-      people: prevState.people.map(person =>
-        person.id === id ? { ...person, person_name: newName } : person
-      )
+      people: renamePerson(prevState.people, id, newName)
     }))
   }
 
@@ -2095,7 +2146,7 @@ class PicasaScreen extends React.Component{
       return (
       <div>
         <ErrorBoundary label='The people list' key='people-sidebar'>
-          <PersonSidebar people={this.state.people} setSource={this.setApiUrl} unlabeled={this.state.unlabeled_toggle} only_unverified={this.state.only_unverified_toggle} onRenamePerson={this.openRenameModal} onMergePerson={this.openMergeModal} reviewFlaggedOnly={this.state.reviewFlaggedOnly} onSelectReviewFlagged={this.selectReviewFlagged} reviewFlaggedUnverifiedOnly={this.state.reviewFlaggedUnverifiedOnly} onSelectReviewFlaggedUnverified={this.selectReviewFlaggedUnverified} possMediaFilter={this.state.possMediaFilter} reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly} onSelectReviewFlaggedNoProposal={this.selectReviewFlaggedNoProposal} showIgnoreReview={this.state.showIgnoreReview} countsLoaded={this.state.counts_fetched} />
+          <PersonSidebar people={this.state.people} selectedId={this.state.api_id} setSource={this.setApiUrl} unlabeled={this.state.unlabeled_toggle} only_unverified={this.state.only_unverified_toggle} onRenamePerson={this.openRenameModal} onMergePerson={this.openMergeModal} reviewFlaggedOnly={this.state.reviewFlaggedOnly} onSelectReviewFlagged={this.selectReviewFlagged} reviewFlaggedUnverifiedOnly={this.state.reviewFlaggedUnverifiedOnly} onSelectReviewFlaggedUnverified={this.selectReviewFlaggedUnverified} possMediaFilter={this.state.possMediaFilter} reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly} onSelectReviewFlaggedNoProposal={this.selectReviewFlaggedNoProposal} showIgnoreReview={this.state.showIgnoreReview} countsLoaded={this.state.counts_fetched} />
         </ErrorBoundary>
         <ImageScreen
           tab={this.state.tab}
@@ -2140,7 +2191,7 @@ class PicasaScreen extends React.Component{
       return (
       <div>
         <ErrorBoundary label='The folder list' key='folder-sidebar'>
-          <FolderSidebar folders={this.state.folders} setSource={this.setApiUrl} />
+          <FolderSidebar folders={this.state.folders} selectedId={this.state.api_id} setSource={this.setApiUrl} />
         </ErrorBoundary>
         <ImageScreen
           tab={this.state.tab}

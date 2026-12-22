@@ -1,43 +1,29 @@
 import React from 'react';
-// import Folder from './folderObj'
 import '../css/folderList.css'
 
+// Controlled, like PersonSidebar: the selected folder lives in PicasaScreen
+// (props.selectedId) and is matched by id, so it survives tab switches
+// (AUDIT.md M1). On mount, if nothing valid is selected yet (a first visit
+// to this tab, or the remembered folder is gone), it selects the first one.
 class FolderSidebar extends React.Component{
-  
-  constructor(props) {
-    super(props);
-    this.state = {
-      folders: this.props.folders,
-      folderSelected: 0
-    }
 
-    var default_url = this.props.folders[0]
-    this.props.setSource('folder', default_url.url, default_url.id)
-  }
-  
-  componentDidUpdate(prevProps, prevState, snapshot) {
-        
-    if (prevState.folders !== this.props.folders){
-      this.setState({
-        folders: this.props.folders,
-      })
+  componentDidMount() {
+    const folders = this.props.folders
+    if (folders.length > 0 && !folders.some(f => f.id === this.props.selectedId)){
+      this.props.setSource('folder', folders[0].url, folders[0].id, 0)
     }
   }
-
 
   handleClick(index, url, id) {
-    // console.log("Folder: ", index, url)
-    this.props.setSource('folder', url, id)
-    this.setState({ folderSelected: index })
+    this.props.setSource('folder', url, id, index)
   }
 
   makeFolder (value, index, selected) {
     var className = selected ? 'click-state' : 'base-state';
     return(
-      <button 
-        className={className} 
-        key={index}
-        // className={className}
+      <button
+        className={className}
+        key={`folder-${value.id}`}
         onClick = {() => this.handleClick(index, value.url, value.id) }
       >
         {value.top_level_name}  ({value.num_images})
@@ -46,36 +32,38 @@ class FolderSidebar extends React.Component{
   }
 
   render() {
-    // const folders = this.props.folders
+    const folders = this.props.folders
+
+    // An empty list used to crash here (folders[0].year) and blank the app
+    // (AUDIT.md L7).
+    if (folders.length === 0){
+      return (
+        <div className="sidebarList" id="folderSidebar">
+          <p className='yearDivider'>No folders yet</p>
+        </div>
+      )
+    }
+
+    // Folders arrive sorted newest year first (PicasaScreen's
+    // compareDirectories); a divider starts each new year. Keys are prefixed
+    // so a year (e.g. 2014) can't collide with a folder's key (AUDIT.md L7).
     const items = []
-    
-    const myData = [].concat(this.state.folders)
-    myData.sort()
-
-    var currentFolderYear = myData[0].year;
-    items.push(<p key={currentFolderYear} className='yearDivider'>{currentFolderYear}</p>)
-
-    // TODO: key values need to be more stable
-    for (const [index, value] of myData.entries()) {
-      // items.push(<button key={index} className="folderButton">{value}</button>)
+    let currentFolderYear = null
+    for (const [index, value] of folders.entries()) {
       if (value.year !== currentFolderYear){
-
-        items.push(<p key={value.year} className='yearDivider'>{value.year}</p>)
+        items.push(<p key={`year-${value.year}`} className='yearDivider'>{value.year}</p>)
         currentFolderYear = value.year
       }
-
-      var obj = this.makeFolder(value, index, this.state.folderSelected === index)
-
-      items.push(obj)
+      items.push(this.makeFolder(value, index, value.id === this.props.selectedId))
     }
-    
+
     return(
       <div className="sidebarList" id="folderSidebar">
         {items}
       </div>
     );
   }
-  
+
 }
 
 export default FolderSidebar

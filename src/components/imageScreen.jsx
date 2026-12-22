@@ -122,6 +122,8 @@ class ImageScreen extends React.Component{
       // Gallery uses this to decide whether a modal image needs the
       // fast-then-accurate two-stage load.
       videoFaceIds: [],
+      // {tab, api_id} the ids above were fetched for - see startFetches.
+      dataFor: null,
     }
 
     // Bumped every time componentDidUpdate kicks off a new pair of
@@ -155,6 +157,15 @@ class ImageScreen extends React.Component{
     // this.ref = React.createRef();
   }
 
+  // Fetches on first appearance too, not only when the selection changes
+  // (AUDIT.md M1). Leaving for the Tools tab unmounts this component, and
+  // coming back used to remount it with the same, already-selected person -
+  // componentDidUpdate saw no change, nothing was fetched, and the gallery
+  // stayed blank until another person was clicked.
+  componentDidMount(){
+    this.startFetches()
+  }
+
   componentDidUpdate(prevProps, prevState, snapshot){
 
     // groupByCluster only makes sense alongside only_unverified - reset
@@ -165,114 +176,136 @@ class ImageScreen extends React.Component{
     }
 
     if (this.props.api_id !== prevProps.api_id ||
+        // People <-> Folders reuses this same instance; an id can be a
+        // valid person id and a valid folder id at once, so a tab change
+        // alone must refetch too.
+        this.props.tab !== prevProps.tab ||
         this.props.unlabeled !== prevProps.unlabeled ||
         this.props.only_unverified !== prevProps.only_unverified ||
         this.props.refreshVersion !== prevProps.refreshVersion ||
         this.props.reviewFlaggedOnly !== prevProps.reviewFlaggedOnly ||
         this.props.reviewFlaggedUnverifiedOnly !== prevProps.reviewFlaggedUnverifiedOnly ||
         this.props.reviewFlaggedNoProposalOnly !== prevProps.reviewFlaggedNoProposalOnly){
-      const generation = ++this._fetchGeneration
-      const debugTag = `[ImageScreen ${this.props.api_id}]`
-      this.setState({loading: true})
-      this.setState({loading_definite: true})
-      this.setState({loading_poss: true})
-      this.setState({loading_ignore_review: true})
-      // Clear out the previous person's ids immediately, rather than
-      // leaving them in state until the new fetches resolve - without
-      // this, if the "possible" fetch below finishes before "definite"
-      // does, loading flips to false and Gallery mounts using whichever
-      // stale imagery_ids happens to still be sitting in state from
-      // the last person, producing a gallery that mixes both people's
-      // images.
-      this.setState({imagery_ids: [], possible_ids: [], ignore_review_ids: [], clusterGroups: {}, videoFaceIds: []})
-
-      if (this.props.tab === 'People'){
-        var req_type = 'face_declared'
-        // var api_id = this.props.api_id_person
-        //face_declared', 'face_poss
-      }else if (this.props.tab === 'Folders'){
-        req_type = 'directory'
-        // api_id = this.props.api_id_folder
-      }else{
-        console.log(debugTag, "Invalid state")
-      }
-
-      var imagery_url = ''
-      // reviewFlaggedOnly faces are always still-undeclared (blank
-      // declared_name) by definition, same as the unlabeled toggle -
-      // skip the "definite"/face_declared fetch the same way, or it'd
-      // pull in .ignore's already-declared faces too.
-      if (! ((this.props.unlabeled || this.props.reviewFlaggedOnly) && this.props.tab === "People") || this.props.tab !== 'People' || this.props.api_id === this.props.unassigned_person_id) {
-        imagery_url = store.get('api_url') + '/paginate_obj_ids/' + this.props.api_id + '/' + req_type
-        this._fetchPaginatedIds(imagery_url, {
-          only_unverified: this.props.only_unverified,
-          // Verify screen's ".ignore" subordinate row ("Flagged &
-          // unverified") - see picasaScreen.jsx's
-          // reviewFlaggedUnverifiedOnly. Harmless to always include;
-          // the backend only honors it for the .ignore person, and
-          // only alongside only_unverified=true (PersonParamView's
-          // face_declared/do_only_unverified branch).
-          ...(this.props.reviewFlaggedUnverifiedOnly ? { flagged: true } : {}),
-        }, () => this._fetchGeneration, generation, 1,
-          (pageData, isFirstPage) => {
-            this.setState(prevState => ({
-              imagery_ids: isFirstPage ? pageData.id_list : [...prevState.imagery_ids, ...pageData.id_list],
-              clusterGroups: isFirstPage
-                ? (pageData.cluster_groups || {})
-                : { ...prevState.clusterGroups, ...(pageData.cluster_groups || {}) },
-            }))
-            this.mergeVideoFaceIds(pageData.video_face_ids)
-            if (isFirstPage){
-              this.setState({loading_definite: false})
-              // Only the fetch that finishes last should flip the
-              // overall loading flag - if we did it unconditionally here,
-              // Gallery could mount before the still-in-flight "possible"/
-              // "ignore review" fetches (below) have had a chance to
-              // populate their own ids.
-              if (!this.state.loading_poss && !this.state.loading_ignore_review){
-                this.setState({loading: false})
-              }
-            }
-          },
-          (e, isFirstPage) => {
-            console.error(debugTag, `GET (definite) FAILED${isFirstPage ? ' - loading state will stay stuck without this' : ' (background page - already-shown results are unaffected)'}`, e)
-            // A later background page failing just stops the stream
-            // silently - whatever already loaded stays visible/usable,
-            // no error state needed for a mid-stream trickle glitch.
-            if (isFirstPage){
-              this.setState({loading_definite: false, loading: false})
-            }
-          }
-        )
-      }else{
-        this.setState({imagery_ids: []});
-        this.setState({loading_definite: false})
-      }
-
-      // reviewFlaggedUnverifiedOnly only ever coexists with only_unverified
-      // (see picasaScreen.jsx's setToggle) so !this.props.only_unverified
-      // already covers it, but this view genuinely has no possible-match
-      // concept either way.
-      if (this.props.tab === 'People' && !this.props.only_unverified){
-        this._startPossibleIdsFetch(true)
-        this._startIgnoreReviewIdsFetch(true)
-      }
-      else{
-        // No "possible"/"ignore review" concept outside the People tab
-        // (e.g. Folders), and the "verify unverified faces" gallery
-        // (only_unverified) deliberately excludes possible/unlabeled
-        // matches too - it should show only the person's already-assigned
-        // faces that still need verifying, not proposed matches tacked on
-        // the end. Nothing async to wait on here either way. Don't flip the
-        // overall loading flag though; the "definite" fetch above
-        // (still in flight for this tab) owns that via its own
-        // !this.state.loading_poss/!this.state.loading_ignore_review check
-        // once it resolves.
-        this.setState({possible_ids: [], ignore_review_ids: []})
-        this.setState({loading_poss: false, loading_ignore_review: false})
-      }
+      this.startFetches()
     }
 
+  }
+
+  // One of the three per-selection fetches (definite/face_declared, possible/
+  // face_poss, ignore review) has its first page in, or failed. Marks it done
+  // and clears the overall `loading` gate only once all three are - in a
+  // single functional update (AUDIT.md M8). This used to set its own flag and
+  // then read the other two off this.state; when two replies landed before
+  // React applied the first one's update, each saw the other as still
+  // loading, nobody cleared `loading`, and the gallery stayed blank.
+  markFetchDone(flag){
+    this.setState(prevState => {
+      const next = { ...prevState, [flag]: false }
+      return {
+        [flag]: false,
+        loading: next.loading_definite || next.loading_poss || next.loading_ignore_review,
+      }
+    })
+  }
+
+  // Starts the fetches for the current selection, abandoning any older
+  // in-flight ones (see _fetchGeneration). A null api_id means nothing is
+  // selected yet (e.g. the Folders tab before its sidebar picks the first
+  // folder) - nothing to fetch, and the gallery stays empty until there is.
+  startFetches(){
+    // Which selection the ids in state belong to - render only shows the
+    // gallery when this matches the current props (see buildScreen).
+    const dataFor = { tab: this.props.tab, api_id: this.props.api_id }
+    if (this.props.api_id === null || this.props.api_id === undefined){
+      ++this._fetchGeneration
+      this.setState({loading: true, dataFor, imagery_ids: [], possible_ids: [], ignore_review_ids: []})
+      return
+    }
+    const generation = ++this._fetchGeneration
+    const debugTag = `[ImageScreen ${this.props.api_id}]`
+    this.setState({loading: true, dataFor})
+    this.setState({loading_definite: true})
+    this.setState({loading_poss: true})
+    this.setState({loading_ignore_review: true})
+    // Clear out the previous person's ids immediately, rather than
+    // leaving them in state until the new fetches resolve - without
+    // this, if the "possible" fetch below finishes before "definite"
+    // does, loading flips to false and Gallery mounts using whichever
+    // stale imagery_ids happens to still be sitting in state from
+    // the last person, producing a gallery that mixes both people's
+    // images.
+    this.setState({imagery_ids: [], possible_ids: [], ignore_review_ids: [], clusterGroups: {}, videoFaceIds: []})
+
+    if (this.props.tab === 'People'){
+      var req_type = 'face_declared'
+      // var api_id = this.props.api_id_person
+      //face_declared', 'face_poss
+    }else if (this.props.tab === 'Folders'){
+      req_type = 'directory'
+      // api_id = this.props.api_id_folder
+    }else{
+      console.log(debugTag, "Invalid state")
+    }
+
+    var imagery_url = ''
+    // reviewFlaggedOnly faces are always still-undeclared (blank
+    // declared_name) by definition, same as the unlabeled toggle -
+    // skip the "definite"/face_declared fetch the same way, or it'd
+    // pull in .ignore's already-declared faces too.
+    if (! ((this.props.unlabeled || this.props.reviewFlaggedOnly) && this.props.tab === "People") || this.props.tab !== 'People' || this.props.api_id === this.props.unassigned_person_id) {
+      imagery_url = store.get('api_url') + '/paginate_obj_ids/' + this.props.api_id + '/' + req_type
+      this._fetchPaginatedIds(imagery_url, {
+        only_unverified: this.props.only_unverified,
+        // Verify screen's ".ignore" subordinate row ("Flagged &
+        // unverified") - see picasaScreen.jsx's
+        // reviewFlaggedUnverifiedOnly. Harmless to always include;
+        // the backend only honors it for the .ignore person, and
+        // only alongside only_unverified=true (PersonParamView's
+        // face_declared/do_only_unverified branch).
+        ...(this.props.reviewFlaggedUnverifiedOnly ? { flagged: true } : {}),
+      }, () => this._fetchGeneration, generation, 1,
+        (pageData, isFirstPage) => {
+          this.setState(prevState => ({
+            imagery_ids: isFirstPage ? pageData.id_list : [...prevState.imagery_ids, ...pageData.id_list],
+            clusterGroups: isFirstPage
+              ? (pageData.cluster_groups || {})
+              : { ...prevState.clusterGroups, ...(pageData.cluster_groups || {}) },
+          }))
+          this.mergeVideoFaceIds(pageData.video_face_ids)
+          if (isFirstPage) this.markFetchDone('loading_definite')
+        },
+        (e, isFirstPage) => {
+          console.error(debugTag, `GET (definite) FAILED${isFirstPage ? ' - loading state will stay stuck without this' : ' (background page - already-shown results are unaffected)'}`, e)
+          // A later background page failing just stops the stream
+          // silently - whatever already loaded stays visible/usable,
+          // no error state needed for a mid-stream trickle glitch.
+          if (isFirstPage) this.markFetchDone('loading_definite')
+        }
+      )
+    }else{
+      this.setState({imagery_ids: []});
+      this.markFetchDone('loading_definite')
+    }
+
+    // reviewFlaggedUnverifiedOnly only ever coexists with only_unverified
+    // (see picasaScreen.jsx's setToggle) so !this.props.only_unverified
+    // already covers it, but this view genuinely has no possible-match
+    // concept either way.
+    if (this.props.tab === 'People' && !this.props.only_unverified){
+      this._startPossibleIdsFetch(true)
+      this._startIgnoreReviewIdsFetch(true)
+    }
+    else{
+      // No "possible"/"ignore review" concept outside the People tab
+      // (e.g. Folders), and the "verify unverified faces" gallery
+      // (only_unverified) deliberately excludes possible/unlabeled
+      // matches too - it should show only the person's already-assigned
+      // faces that still need verifying, not proposed matches tacked on
+      // the end. Nothing async to wait on here either way.
+      this.setState({possible_ids: [], ignore_review_ids: []})
+      this.markFetchDone('loading_poss')
+      this.markFetchDone('loading_ignore_review')
+    }
   }
 
   // Fetches face_poss from page 1, ordered by the classifier's weight_1
@@ -317,21 +350,11 @@ class ImageScreen extends React.Component{
           possible_ids: isFirstPage ? pageData.id_list : [...prevState.possible_ids, ...pageData.id_list],
         }))
         this.mergeVideoFaceIds(pageData.video_face_ids)
-        if (isFirstPage && isInitialLoad){
-          this.setState({loading_poss: false})
-          // Same reasoning as the "definite" handler above - only flip
-          // loading once all three fetches for this generation are
-          // actually done.
-          if (!this.state.loading_definite && !this.state.loading_ignore_review){
-            this.setState({loading: false})
-          }
-        }
+        if (isFirstPage && isInitialLoad) this.markFetchDone('loading_poss')
       },
       (e, isFirstPage) => {
         console.error(debugTag, `GET (possible) FAILED${isFirstPage ? ' - loading state will stay stuck without this' : ' (background page - already-shown results are unaffected)'}`, e)
-        if (isFirstPage && isInitialLoad){
-          this.setState({loading_poss: false, loading: false})
-        }
+        if (isFirstPage && isInitialLoad) this.markFetchDone('loading_poss')
       }
     )
   }
@@ -357,18 +380,11 @@ class ImageScreen extends React.Component{
           ignore_review_ids: isFirstPage ? pageData.id_list : [...prevState.ignore_review_ids, ...pageData.id_list],
         }))
         this.mergeVideoFaceIds(pageData.video_face_ids)
-        if (isFirstPage && isInitialLoad){
-          this.setState({loading_ignore_review: false})
-          if (!this.state.loading_definite && !this.state.loading_poss){
-            this.setState({loading: false})
-          }
-        }
+        if (isFirstPage && isInitialLoad) this.markFetchDone('loading_ignore_review')
       },
       (e, isFirstPage) => {
         console.error(debugTag, `GET (ignore review) FAILED${isFirstPage ? ' - loading state will stay stuck without this' : ' (background page - already-shown results are unaffected)'}`, e)
-        if (isFirstPage && isInitialLoad){
-          this.setState({loading_ignore_review: false, loading: false})
-        }
+        if (isFirstPage && isInitialLoad) this.markFetchDone('loading_ignore_review')
       }
     )
   }
@@ -601,8 +617,15 @@ class ImageScreen extends React.Component{
       ? [...this.state.imagery_ids].reverse()
       : this.state.imagery_ids
 
+    // Only while the loaded ids belong to the current tab + selection. A
+    // People <-> Folders switch re-renders this component with the new
+    // props once BEFORE componentDidUpdate starts the refetch - without this
+    // check, that render handed the old tab's ids to Gallery under the new
+    // tab, briefly requesting ~100 wrong images.
+    const dataFor = this.state.dataFor
+    const dataIsCurrent = !!dataFor && dataFor.tab === this.props.tab && dataFor.api_id === this.props.api_id
     var body = null
-    if (! this.state.loading){
+    if (!this.state.loading && dataIsCurrent){
       // Last-resort boundary for a crash in Gallery's own render (its grid
       // and modal have their own, inner boundaries that keep its state).
       // Keyed on the selection so picking a different person also resets it.

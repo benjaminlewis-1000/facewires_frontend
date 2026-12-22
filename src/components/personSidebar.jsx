@@ -39,29 +39,20 @@ function SidebarPersonContextWrapper({ id, name, children }) {
 // https://www.codeproject.com/Tips/1215984/Update-State-of-a-Component-from-Another-in-React
 class PersonSidebar extends React.Component {
 
-  constructor(props) {
-    super(props);
-    // console.log(props)
-    var default_url = this.props.people.find(element =>element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === 'Unassigned');
-    // this.props.setSource(default_url.url)
-    this.state = {
-      personSelected: -100,
-      // Stable id of the selected person, tracked alongside the
-      // display-position `personSelected` index - see componentDidUpdate,
-      // which needs id (not position) to reliably tell whether the
-      // selection survived a `people` array change, since removing
-      // someone from the list (e.g. a merge) shifts everyone after them
-      // to a different index.
-      personSelectedId: default_url.id,
-    }
-
-    this.props.setSource('person', default_url.url, default_url.id, -100)
+  // Controlled: which person is selected lives in PicasaScreen
+  // (props.selectedId, its api_id) and is matched by id - never by row
+  // position (AUDIT.md M10). This component used to keep its own
+  // index-based copy, so adding a person (send to a new person) or removing
+  // one (merge) shifted the highlight onto a neighbouring row while the
+  // gallery stayed on the right person. It also no longer picks a selection
+  // in its constructor: PicasaScreen sets the initial one and remembers it
+  // across tab switches (AUDIT.md M1).
+  componentDidMount() {
+    this.reconcileSelection()
   }
 
   handleClick(index, url, id) {
-    // console.log(index, url)
     this.props.setSource('person', url, id, index)
-    this.setState({ personSelected: index, personSelectedId: id })
   }
 
   // Subordinate ".ignore" row ("Flagged for review") - same underlying
@@ -71,23 +62,20 @@ class PersonSidebar extends React.Component {
   // switching into that filtered view is handled by the parent
   // (onSelectReviewFlagged), since it needs to flip a flag ImageScreen's
   // fetch reads - see picasaScreen.jsx.
-  handleReviewFlaggedClick(index, id) {
+  handleReviewFlaggedClick() {
     this.props.onSelectReviewFlagged && this.props.onSelectReviewFlagged()
-    this.setState({ personSelected: index, personSelectedId: id })
   }
 
   // Same idea, for the "Flagged & unverified" subordinate row - see
   // makeReviewFlaggedUnverifiedRow below.
-  handleReviewFlaggedUnverifiedClick(index, id) {
+  handleReviewFlaggedUnverifiedClick() {
     this.props.onSelectReviewFlaggedUnverified && this.props.onSelectReviewFlaggedUnverified()
-    this.setState({ personSelected: index, personSelectedId: id })
   }
 
   // .ignore's "Flagged, lost proposal" subordinate row (2026-11-10) - see
   // makeReviewFlaggedNoProposalRow below.
-  handleReviewFlaggedNoProposalClick(index, id) {
+  handleReviewFlaggedNoProposalClick() {
     this.props.onSelectReviewFlaggedNoProposal && this.props.onSelectReviewFlaggedNoProposal()
-    this.setState({ personSelected: index, personSelectedId: id })
   }
 
   // Same filtering logic used by render(), but returned as data so
@@ -102,8 +90,7 @@ class PersonSidebar extends React.Component {
     const only_unlabeled = this.props.unlabeled
     const only_unverified = this.props.only_unverified
 
-    const myData = [].concat(people)
-    myData.sort()
+    const myData = people
     const found_idx = myData.findIndex(element => element.person_name === "_NO_FACE_ASSIGNED_" || element.person_name === 'Unassigned')
 
     const passesFilter = (value) => {
@@ -184,14 +171,14 @@ class PersonSidebar extends React.Component {
         this.props.possMediaFilter === prevProps.possMediaFilter){
       return
     }
+    this.reconcileSelection()
+  }
 
-    // Identity check by id (not array position) - a person's index shifts
-    // whenever someone earlier in the list is removed entirely (e.g. a
-    // merge), which would otherwise make this spuriously match a
-    // different person who happens to now sit at the old index. -100
-    // (Unassigned) is a fixed sentinel rather than a real position, so
-    // it's still safe to compare directly.
-    const isSelected = (e) => this.state.personSelected === -100 ? e.index === -100 : e.value.id === this.state.personSelectedId
+  // If the selected person isn't visible under the current filters (or no
+  // longer exists), move the selection to the next visible person. Runs on
+  // mount too, so a selection restored after a tab switch is re-checked.
+  reconcileSelection() {
+    const isSelected = (e) => e.value.id === this.props.selectedId
     const entries = this.getFilteredEntries()
     const stillPresent = entries.some(isSelected)
     if (stillPresent) return
@@ -225,7 +212,6 @@ class PersonSidebar extends React.Component {
       if (!next) next = entries[0]
 
       this.props.setSource('person', next.value.url, next.value.id, next.index)
-      this.setState({ personSelected: next.index, personSelectedId: next.value.id })
     }
   }
 
@@ -325,7 +311,7 @@ class PersonSidebar extends React.Component {
       <button
         key={`${ignoreIndex}-flagged`}
         className={className}
-        onClick={() => this.handleReviewFlaggedClick(ignoreIndex, ignoreValue.id)}
+        onClick={() => this.handleReviewFlaggedClick()}
       >
         {`↳ Flagged for review   (${count})`}
       </button>
@@ -350,7 +336,7 @@ class PersonSidebar extends React.Component {
       <button
         key={`${ignoreIndex}-flagged-unverified`}
         className={className}
-        onClick={() => this.handleReviewFlaggedUnverifiedClick(ignoreIndex, ignoreValue.id)}
+        onClick={() => this.handleReviewFlaggedUnverifiedClick()}
       >
         {`↳ Flagged & unverified   (${count})`}
       </button>
@@ -371,7 +357,7 @@ class PersonSidebar extends React.Component {
       <button
         key={`${ignoreIndex}-flagged-no-proposal`}
         className={className}
-        onClick={() => this.handleReviewFlaggedNoProposalClick(ignoreIndex, ignoreValue.id)}
+        onClick={() => this.handleReviewFlaggedNoProposalClick()}
       >
         {`↳ Flagged, lost proposal   (${count})`}
       </button>
@@ -414,9 +400,9 @@ class PersonSidebar extends React.Component {
     var items = entries.flatMap(({ index, value }) => {
       if (index === -100){
         const noOne = { ...value, person_name: 'Unassigned' }
-        return [this.makePerson(noOne, -100, this.state.personSelected === -100 && noSubviewActive, only_unverified, only_unlabeled)]
+        return [this.makePerson(noOne, -100, value.id === this.props.selectedId && noSubviewActive, only_unverified, only_unlabeled)]
       }
-      const rows = [this.makePerson(value, index, this.state.personSelected === index && noSubviewActive, only_unverified, only_unlabeled)]
+      const rows = [this.makePerson(value, index, value.id === this.props.selectedId && noSubviewActive, only_unverified, only_unlabeled)]
       // "Flagged for review" only makes sense in unlabeled mode - its
       // faces are always still-undeclared (see picasaScreen.jsx's
       // reviewFlaggedOnly reset when unlabeled is turned off). "Flagged &

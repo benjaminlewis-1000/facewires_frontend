@@ -1,35 +1,28 @@
 import axiosInstance from './axios_setup';
+import { isAuthFailure } from './authRedirect';
 
+// Is the Django/Authelia session still good? Three possible answers
+// (AUDIT.md M5):
+//   true  - the backend answered with real JSON
+//   false - the backend says no: its login page (HTML), or a 401/403.
+//           axios_setup.jsx's interceptor retries an HTML reply a few times
+//           and then turns it into a 401, so both cases arrive here as an
+//           auth failure.
+//   null  - couldn't tell: no response at all (network still down after a
+//           laptop wakes, a timeout) or a 5xx (backend restarting).
+// Callers must only log the user out on `false`. This used to return false
+// for every failure, so waking the laptop before Wi-Fi reconnected, or a
+// backend restart landing on the 10-minute heartbeat, bounced a perfectly
+// good session through the login page.
 const isLoggedIn = async () => {
-  console.log("--- STARTING SSO AUTH CHECK ---");
   try {
     const response = await axiosInstance.get('/parameters/');
-    
-    console.log("Axios request succeeded!");
-    console.log("Status Code:", response.status);
-    console.log("Headers object:", response.headers);
-    console.log("Content-Type header:", response.headers['content-type']);
-    console.log("First 100 chars of data payload:", String(JSON.stringify(response.data)).substring(0, 100));
-
     const contentType = response.headers['content-type'] || '';
-    if (contentType.includes('text/html')) {
-      console.log("Result: Found HTML! Returning FALSE (logged out)");
-      return false;
-    }
-    
-    console.log("Result: Clean JSON payload! Returning TRUE (logged in)");
-    return true; 
+    return !contentType.includes('text/html');
   } catch (error) {
-    console.log("Axios request hit the CATCH block!");
-    if (error.response) {
-      console.log("Server responded with error status:", error.response.status);
-      console.log("Error response headers:", error.response.headers);
-    } else if (error.request) {
-      console.log("No response received. The network request was made but timed out or dropped.");
-    } else {
-      console.log("Error setting up the request:", error.message);
-    }
-    return false;
+    if (isAuthFailure(error)) return false;
+    console.warn('Session check could not reach the server - not treating it as a logout', error?.code || error?.message);
+    return null;
   }
 };
 
