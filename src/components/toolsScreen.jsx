@@ -8,6 +8,7 @@ import VideoFaceExtractionTool from './videoFaceExtractionTool';
 import ClassificationSettingsTool from './classificationSettingsTool';
 import RotationReviewTool from './rotationReviewTool';
 import MediaTimelineTool from './mediaTimelineTool';
+import ErrorBoundary from './errorBoundary';
 
 // The first real tools this tab has had - see CLAUDE.md. Everything
 // below them is still the original mocked scaffolding (names/content all
@@ -108,6 +109,7 @@ class ToolsScreen extends React.Component {
         </div>
 
         <div className='imageScreen'>
+          <ErrorBoundary label={selectedTool.name} key={this.state.selectedToolId}>
           {this.state.selectedToolId === 'geocode-review' ? (
             <GeocodeReviewTool />
           ) : this.state.selectedToolId === 'camera-gps-backfill' ? (
@@ -185,6 +187,7 @@ class ToolsScreen extends React.Component {
             </div>
           </div>
           )}
+          </ErrorBoundary>
         </div>
       </div>
     );

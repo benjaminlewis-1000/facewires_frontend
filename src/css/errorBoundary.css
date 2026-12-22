@@ -1,0 +1,45 @@
+/* Fallback shown by ErrorBoundary (components/errorBoundary.jsx) when a
+   panel crashes - deliberately plain so it can't itself depend on anything
+   that might be what broke. */
+.errorBoundary {
+  margin: 16px;
+  padding: 12px 16px;
+  max-width: 560px;
+  border: 1px solid #d9a3a3;
+  border-left: 4px solid #b03a3a;
+  border-radius: 4px;
+  background: #fdf3f3;
+  color: #333;
+  font-size: 14px;
+}
+
+.errorBoundaryCompact {
+  margin: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.errorBoundaryFullPage {
+  margin: 80px auto;
+}
+
+.errorBoundaryTitle {
+  margin: 0 0 6px;
+  font-weight: bold;
+}
+
+.errorBoundaryNote {
+  margin: 0 0 6px;
+}
+
+.errorBoundaryMessage {
+  margin: 0 0 10px;
+  font-family: monospace;
+  font-size: 12px;
+  color: #7a2a2a;
+  word-break: break-word;
+}
+
+.errorBoundaryCompact .errorBoundaryMessage {
+  margin-bottom: 4px;
+}

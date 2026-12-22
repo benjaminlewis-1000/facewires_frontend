@@ -6,6 +6,26 @@ import axiosInstance from './axios_setup'
 import { withRetry } from './apiRetry';
 import { assignFaceToPerson } from './faceActions';
 
+// Plain case-insensitive substring match. This used to build
+// `new RegExp(filterValue, 'gi')` straight from the typed text, so typing
+// "(", "[", "*", "+", "?" or a backslash threw a SyntaxError during render and
+// blanked the whole app (AUDIT.md H4).
+export function nameMatches(name, query){
+  return name.toLowerCase().includes(query.toLowerCase())
+}
+
+// The search list's rows, in display and arrow-key order: every person whose
+// name matches, then - if what's typed isn't blank and isn't already exactly
+// someone's name - an explicit "Create new person" row (AUDIT.md M7).
+export function searchRows(peopleOptions, filterValue){
+  const rows = peopleOptions.filter(p => nameMatches(p.text, filterValue))
+  const typed = filterValue.trim()
+  if (typed && !peopleOptions.some(p => p.text.toLowerCase() === typed.toLowerCase())){
+    rows.push({ create: true, text: typed, key: '__create__' })
+  }
+  return rows
+}
+
 // PureComponent so a re-render of the parent LazyImage (e.g. from the
 // gallery-wide re-renders trackWindowScroll forces on scroll) doesn't
 // force this - a real search input + dropdown, mounted on every tile on
@@ -361,23 +381,31 @@ clickList(event, textValue, api_key){
 }
 
 onChange(event){
-   // event.persist();
-  this.setState({filterValue: event.target.value})
+  // Every keystroke changes which rows exist, so the highlight goes back to
+  // the top one - a stale index could otherwise point past the end of the
+  // shrunken list (AUDIT.md M7).
+  this.setState({filterValue: event.target.value, listOrder: 0})
 }
 
-keyPress(event, option){
-  if (event.key === 'Enter'){
-    if (option === undefined){
-      this.assignPerson(event.target.value, -1, false)
-    }else{
-      this.assignPerson(option.text, option.api_key, true)
-    }
+// Enter acts on exactly the highlighted row - a person, or the explicit
+// "Create" row - never on the raw typed text by itself (AUDIT.md M7:
+// with a stale highlight, Enter used to create a new person named after
+// whatever partial text was in the box).
+keyPress(event){
+  if (event.key !== 'Enter') return
+  const rows = searchRows(this.props.peopleOptions, this.state.filterValue)
+  const row = rows[Math.min(this.state.listOrder, rows.length - 1)]
+  if (!row) return
+  this.chooseRow(row)
+}
 
+chooseRow(row){
+  this.setState({visible: false})
+  if (row.create){
+    this.assignPerson(row.text, -1, false)
   }else{
-    // console.log("Enter", event )
-
+    this.assignPerson(row.text, row.api_key, true)
   }
-
 }
 
 keyDown(event){
@@ -404,12 +432,10 @@ keyDown(event){
     return
   }
 
-  var re = new RegExp(this.state.filterValue, 'gi');
-  var options = this.props.peopleOptions.filter(person => person.text.match(re))
+  const rows = searchRows(this.props.peopleOptions, this.state.filterValue)
 
-  // console.log(event.key)
   if (event.key === "ArrowDown"){
-    this.setState({listOrder: Math.min(options.length - 1, this.state.listOrder + 1)});
+    this.setState({listOrder: Math.min(rows.length - 1, this.state.listOrder + 1)});
   }
   if (event.key === "ArrowUp"){
     this.setState({listOrder: Math.max(0, this.state.listOrder - 1)} ) ;
@@ -417,12 +443,6 @@ keyDown(event){
         // }
 }
 
-listClick(inputName, api_key){
-  console.log("Clicked on list.", api_key)
-  this.setState({visible: false})
-  this.assignPerson(inputName, api_key, true)
-  // Basically, push this up to the lazyImg.
-}
 
 blur(){
   setTimeout(() => {  
@@ -432,25 +452,16 @@ blur(){
 
 makeSearchListNew(){
 
-  var optionList = []
-  var re = new RegExp(this.state.filterValue, 'gi');
-  console.log(this.props.peopleOptions)
-  var options = this.props.peopleOptions.filter(person => person.text.match(re))
+  const rows = searchRows(this.props.peopleOptions, this.state.filterValue)
+  const optionList = rows.map((row, index) => {
+    const className = (index === this.state.listOrder ? 'selected item' : 'item') + (row.create ? ' createItem' : '')
+    return (
+      <div className={className} key={row.key} role='option' onClick={() => this.chooseRow(row)}>
+        {row.create ? <span>Create new person "<strong>{row.text}</strong>"</span> : <span>{row.text}</span>}
+      </div>
+    )
+  })
 
-  for (const [index, value] of options.entries()) {
-      if (index === this.state.listOrder){
-        var className='selected item'
-      }else{
-        className='item'
-      }
-      optionList.push(
-        // <div className={className} key={value.key} api_key={value.api_key} role='option' onClick={(e)=>this.clickList(e, value.text, value.api_key)}>
-        <div className={className} key={value.key} api_key={value.api_key} onClick={e => this.listClick(value.text, value.api_key)} onBlur={() => {console.log("blur")}} >
-          <span>{value.text}</span>
-        </div>
-      )
-    } 
-    
   // this.setState({opt_len: optionList.length})
   //menu transition
       //mutableMenu
@@ -499,7 +510,7 @@ makeSearchListNew(){
         // }}
         // ref={(input)=> console.log(input)}
         onChange={(e)=>{this.onChange(e)}}
-        onKeyPress={(e)=>{this.keyPress(e, options[this.state.listOrder])}}
+        onKeyPress={(e) => this.keyPress(e)}
       />
 
       {createPortal(

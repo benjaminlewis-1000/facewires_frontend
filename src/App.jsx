@@ -7,6 +7,7 @@ import {
   Redirect
 } from "react-router-dom";
 import MainApp from "./components/mainApp";
+import ErrorBoundary from "./components/errorBoundary";
 import { FRONTEND_URL, AUTHELIA_LOGIN_URL } from './config';
 
 const RedirectToSSO = () => {
@@ -18,6 +19,9 @@ const RedirectToSSO = () => {
 
 const App = () => {
   return (
+    // Last-resort catch for anything the per-panel boundaries don't cover
+    // (AUDIT.md H4) - better a "reload" page than a blank white screen.
+    <ErrorBoundary fullPage>
     <Router>
       <div className="app-routes">
         <main>
@@ -31,6 +35,7 @@ const App = () => {
         </main>
       </div>
     </Router>
+    </ErrorBoundary>
   );
 };
 

@@ -7,6 +7,7 @@ import store from 'store';
 import { LazyLoadImage } from 'react-lazy-load-image-component';
 // import { LazyLoadImage, trackWindowScroll } from 'react-lazy-load-image-component';
 import Gallery from './gallery'
+import ErrorBoundary from './errorBoundary'
 import { withRetry } from './apiRetry';
 import { useContextMenu, Menu, Item } from 'react-contexify';
 import 'react-contexify/ReactContexify.css';
@@ -602,7 +603,11 @@ class ImageScreen extends React.Component{
 
     var body = null
     if (! this.state.loading){
-      body = <Gallery
+      // Last-resort boundary for a crash in Gallery's own render (its grid
+      // and modal have their own, inner boundaries that keep its state).
+      // Keyed on the selection so picking a different person also resets it.
+      body = <ErrorBoundary label='The gallery' key={`${this.props.tab}-${this.props.api_id}`}>
+             <Gallery
                     ref={this.props.galleryRef}
                     tab={this.props.tab}
                     poss_ids = {this.state.possible_ids}
@@ -626,6 +631,7 @@ class ImageScreen extends React.Component{
                     onHighlightUpdated={this.bumpHighlightVersion}
                     onRecordUndo={this.props.onRecordUndo}
                   />
+             </ErrorBoundary>
     }
 
     return(

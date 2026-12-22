@@ -365,6 +365,13 @@ div.ui.selection.dropdown, input.ui.selection.dropdown{
   border-radius: 3px
 }
 
+/* MutableSelect's explicit "Create new person" row - set apart from real
+   people so it's never mistaken for one (AUDIT.md M7). */
+.personSelectMenu .createItem{
+  font-style: italic;
+  border-top: 1px dashed #c4c4c4;
+}
+
 /* "Ignore review" tiles (2026-11-16) - a flagged .ignore face's
    classifier-ranked next-best guess (poss_ident2), surfaced below a
    divider in this person's own gallery (gallery.jsx's computeVisibleRows/

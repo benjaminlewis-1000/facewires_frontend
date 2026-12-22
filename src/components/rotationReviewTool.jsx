@@ -3,6 +3,7 @@ import Modal from 'react-modal';
 import store from 'store';
 import axiosInstance from './axios_setup';
 import { withRetry } from './apiRetry';
+import RowActionButton from './rowActionButton';
 import '../css/rotationReview.css';
 import '../css/imageModal.css';
 
@@ -624,14 +625,14 @@ class RotationReviewTool extends React.Component {
     return (
       <div className='rotationReviewGridRow' style={{ gridTemplateColumns }} key={rowIndex}>
         {gridRow.map(row => this.renderTile(row))}
-        <button
+        <RowActionButton
           className='rowConfirmButton rotationReviewRowButton'
           style={{ gridColumn: columnCount + 1 }}
           disabled={anyBusyInRow}
           onClick={() => this.handleRowAction(lastInRow.id)}
         >
           Confirm row
-        </button>
+        </RowActionButton>
       </div>
     )
   }

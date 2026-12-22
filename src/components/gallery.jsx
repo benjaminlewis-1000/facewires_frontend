@@ -3,6 +3,8 @@ import store from 'store';
 import '../css/image_tile.css'
 import LazyImage from './lazyImg'
 import MutableSelect from './mutableSelect'
+import RowActionButton from './rowActionButton'
+import ErrorBoundary from './errorBoundary'
 import { List } from 'react-window';
 import Modal from "react-modal";
 import { bulkFaceOperation } from './faceActions';
@@ -20,6 +22,14 @@ const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
 // keeping the whole history of everywhere the user has already been.
 const MODAL_PREFETCH_AHEAD = 10
 const MODAL_PREFETCH_BEHIND = 2
+
+// True when a keystroke is going into something the user is typing in -
+// every gallery hotkey ignores those (see _handleKeyDown). Exported for tests.
+export function isTypingTarget(target){
+  if (!target) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!target.isContentEditable
+}
 
 // Bulk actions recorded on PicasaScreen's undo stack - deliberately empty
 // until undo restores real snapshots (stopgap for AUDIT.md H1; see
@@ -142,13 +152,13 @@ function GalleryRow({ index, style, ariaAttributes, rows, columnCount, tileSize,
         )
       ))}
       {rowButtonMode && lastItem && (
-        <button
+        <RowActionButton
           className='rowConfirmButton'
           style={{ gridColumn: columnCount + 1 }}
           onClick={() => handleRowAction(rowButtonMode, lastItem[1])}
         >
           {rowButtonLabel}
-        </button>
+        </RowActionButton>
       )}
     </div>
   )
@@ -594,6 +604,15 @@ class Gallery extends React.Component{
   }
 
   _handleKeyDown = (event) => {
+    // No gallery hotkey ever acts on a keystroke typed into a text field
+    // (AUDIT.md H2). Most branches below already checked this, but the
+    // Delete and Shift+R branches didn't - typing a capital R in the
+    // person-search box or the Rename modal fired close_assigned on the
+    // current selection, and forward-Delete there on the .ignore tab
+    // hard-ignored it. One guard here covers every branch, including
+    // future ones.
+    if (isTypingTarget(event.target)) return
+
     // Escape closes the modal - react-modal's own Escape handling
     // (ModalPortal.js) is a React onKeyDown prop attached directly to
     // the modal's content <div>, not a document-level listener, so it
@@ -861,16 +880,14 @@ class Gallery extends React.Component{
 
     const cp = this.props.current_person_id
     const ip = this.props.ignore_person_id
-    if (event.key == 'Delete'){
-        console.log(event)
-
-        // If on ignore tab:
-        if ( cp === ip ){
-            console.log("Ignore tab")
-            this.api_action('close_ignored')
-        }else{
-            console.log("Person tab")
-        }
+    if (event.key === 'Delete' && cp === ip){
+        // Hard ignore (.realignore) has no review screen and no undo, so
+        // it always asks first (AUDIT.md Q1).
+        const n = new Set(this.state.imgsSelected).size
+        if (n === 0) return
+        const ok = window.confirm(
+          `Hard-ignore ${n} face${n === 1 ? '' : 's'}? They move to .realignore, which has no review screen in the app, and this can't be undone.`)
+        if (ok) this.api_action('close_ignored')
     }
     if (event.key === 'R' && event.shiftKey){
         console.log("Shift-r")
@@ -2141,6 +2158,7 @@ class Gallery extends React.Component{
           overlayClassName="Overlay"
           shouldCloseOnOverlayClick={true}
         >
+          <ErrorBoundary label='The image viewer' key={this.state.modalItemIndex}>
           {this.props.tab === 'Folders' && (
             <button
               className='modalNavButton prev'
@@ -2248,6 +2266,7 @@ class Gallery extends React.Component{
               {this.state.modalFilenameText || 'Filename unavailable'}
             </div>
           )}
+          </ErrorBoundary>
         </Modal>
 
         {this.props.groupByCluster && this.state.expandedClusterId !== null && (
@@ -2288,6 +2307,10 @@ class Gallery extends React.Component{
           </div>
         )}
 
+        {/* Inside Gallery rather than around it, so "Reload this panel"
+            remounts just the grid and keeps this instance's state - in
+            particular `hidden`, the faces already actioned this session. */}
+        <ErrorBoundary label='The gallery grid'>
         <List
           listRef={this.listRef}
           className='galleryGrid'
@@ -2303,6 +2326,7 @@ class Gallery extends React.Component{
           onResize={this.handleListResize}
           overscanCount={3}
         />
+        </ErrorBoundary>
       </div>
     );
 

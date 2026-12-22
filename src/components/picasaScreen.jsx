@@ -14,6 +14,8 @@ import FolderSidebar from './folderSidebar'
 import PersonSidebar from './personSidebar'
 import ImageScreen from './imageScreen'
 import ToolsScreen from './toolsScreen'
+import ErrorBoundary from './errorBoundary'
+import { installWindowDropGuard, installBeforeUnloadGuard, unsavedWorkReason } from './pageGuards'
 import axiosInstance from './axios_setup'
 import { isAuthFailure, takeLastBounceDiagnostic } from './authRedirect';
 import { withRetry } from './apiRetry';
@@ -101,6 +103,18 @@ export function negateDeltas(deltas){
     }
     return negated
   })
+}
+
+// Which of .ignore's subordinate sidebar views is active - 'flagged',
+// 'flaggedUnverified', 'flaggedNoProposal', or null for none. Returns all
+// three flags so they can never get out of step (AUDIT.md M2). Exported for
+// tests.
+export function subviewFlags(which){
+  return {
+    reviewFlaggedOnly: which === 'flagged',
+    reviewFlaggedUnverifiedOnly: which === 'flaggedUnverified',
+    reviewFlaggedNoProposalOnly: which === 'flaggedNoProposal',
+  }
 }
 
 // Owns the text input's own keystroke-by-keystroke state locally.
@@ -814,6 +828,11 @@ class PicasaScreen extends React.Component{
     )
 
     document.addEventListener("keydown", this._handleUndoRedoKeyDown)
+
+    // Don't let a stray file drop or an accidental reload/close silently
+    // throw away uploads, a merge, or an undo in progress (AUDIT.md Q9/Q10).
+    this._uninstallDropGuard = installWindowDropGuard()
+    this._uninstallBeforeUnloadGuard = installBeforeUnloadGuard(() => unsavedWorkReason(this.state))
   }
 
   componentWillUnmount(){
@@ -824,6 +843,8 @@ class PicasaScreen extends React.Component{
     clearTimeout(this.deferredFetchesTimeout)
     clearTimeout(this._peopleListInitialRetryTimer)
     document.removeEventListener("keydown", this._handleUndoRedoKeyDown)
+    this._uninstallDropGuard && this._uninstallDropGuard()
+    this._uninstallBeforeUnloadGuard && this._uninstallBeforeUnloadGuard()
   }
 
   // Silent background poll, same shape as fetchServerStats's background-
@@ -1182,7 +1203,7 @@ class PicasaScreen extends React.Component{
       this.setState({api_source: childUrl})
       this.setState({api_id: childId})
       this.setState({selectedIndex: index})
-      this.setState({reviewFlaggedOnly: false, reviewFlaggedUnverifiedOnly: false, reviewFlaggedNoProposalOnly: false})
+      this.setState(subviewFlags(null))
     }else if (childType === 'person'){
       this.setState({api_source: childUrl})
       this.setState({api_id: childId})
@@ -1191,7 +1212,7 @@ class PicasaScreen extends React.Component{
       // subordinate filtered view" - selectReviewFlagged/
       // selectReviewFlaggedUnverified/selectReviewFlaggedNoProposal below
       // are the only paths that turn any of these back on.
-      this.setState({reviewFlaggedOnly: false, reviewFlaggedUnverifiedOnly: false, reviewFlaggedNoProposalOnly: false})
+      this.setState(subviewFlags(null))
       // possMediaFilter deliberately NOT reset here - it's now a
       // cross-person setting (every row in the sidebar reflects it, not
       // just whoever's selected), so switching to review a different
@@ -1201,64 +1222,33 @@ class PicasaScreen extends React.Component{
     // console.log(this.state.image_api_id)
   }
 
-  // Sidebar's ".ignore" subordinate row ("Flagged for review") - selects
-  // .ignore itself (same as clicking its own row would) plus flips
-  // reviewFlaggedOnly on, which ImageScreen reads to add the extra
-  // mobile_review_hidden filter to its face_poss fetch. See
-  // personSidebar.jsx's makeReviewFlaggedRow/handleReviewFlaggedClick.
-  selectReviewFlagged = () => {
+  // The three ".ignore" subordinate rows ("Flagged for review", "Flagged &
+  // unverified", "Flagged, lost proposal") are filtered views of .ignore's
+  // own faces, not separate people: each selects .ignore itself and turns on
+  // exactly one sub-view flag, which ImageScreen's fetches read. See
+  // personSidebar.jsx's makeReviewFlagged*Row handlers.
+  //
+  // Always sets all three flags at once via subviewFlags (AUDIT.md M2) -
+  // these used to be three hand-written setStates, and two of them forgot to
+  // clear reviewFlaggedNoProposalOnly, so clicking "Flagged for review" while
+  // on "Flagged, lost proposal" left both on: both rows highlighted, the
+  // gallery still showing the lost-proposal list, and every action
+  // double-decrementing the sidebar counts.
+  selectIgnoreSubview = (which) => {
     const ignoreId = this.state.ignore_person_id
-    const ignorePerson = this.state.people.find(p => p.id === ignoreId)
-    if (!ignorePerson) return
     const index = this.state.people.findIndex(p => p.id === ignoreId)
+    if (index === -1) return
     this.setState({
-      api_source: ignorePerson.url,
+      api_source: this.state.people[index].url,
       api_id: ignoreId,
       selectedIndex: index,
-      reviewFlaggedOnly: true,
-      reviewFlaggedUnverifiedOnly: false,
+      ...subviewFlags(which),
     })
   }
 
-  // Sidebar's ".ignore" subordinate row on the verify screen ("Flagged &
-  // unverified") - mirrors selectReviewFlagged above, but for faces
-  // already declared to .ignore, not yet verified, that were ALSO
-  // flagged at some point (mobile_review_hidden survives confirm - see
-  // CLAUDE.md). See personSidebar.jsx's makeReviewFlaggedUnverifiedRow/
-  // handleReviewFlaggedUnverifiedClick.
-  selectReviewFlaggedUnverified = () => {
-    const ignoreId = this.state.ignore_person_id
-    const ignorePerson = this.state.people.find(p => p.id === ignoreId)
-    if (!ignorePerson) return
-    const index = this.state.people.findIndex(p => p.id === ignoreId)
-    this.setState({
-      api_source: ignorePerson.url,
-      api_id: ignoreId,
-      selectedIndex: index,
-      reviewFlaggedOnly: false,
-      reviewFlaggedUnverifiedOnly: true,
-    })
-  }
-
-  // Sidebar's ".ignore" subordinate row ("Flagged, lost proposal") -
-  // mirrors selectReviewFlagged, but for faces that lost their .ignore
-  // proposal entirely rather than ones still proposed. See
-  // personSidebar.jsx's makeReviewFlaggedNoProposalRow/
-  // handleReviewFlaggedNoProposalClick.
-  selectReviewFlaggedNoProposal = () => {
-    const ignoreId = this.state.ignore_person_id
-    const ignorePerson = this.state.people.find(p => p.id === ignoreId)
-    if (!ignorePerson) return
-    const index = this.state.people.findIndex(p => p.id === ignoreId)
-    this.setState({
-      api_source: ignorePerson.url,
-      api_id: ignoreId,
-      selectedIndex: index,
-      reviewFlaggedOnly: false,
-      reviewFlaggedUnverifiedOnly: false,
-      reviewFlaggedNoProposalOnly: true,
-    })
-  }
+  selectReviewFlagged = () => this.selectIgnoreSubview('flagged')
+  selectReviewFlaggedUnverified = () => this.selectIgnoreSubview('flaggedUnverified')
+  selectReviewFlaggedNoProposal = () => this.selectIgnoreSubview('flaggedNoProposal')
 
   setToggle = (childField) => {
     console.debug( "Child field: ", childField)
@@ -2104,7 +2094,9 @@ class PicasaScreen extends React.Component{
       }
       return (
       <div>
-        <PersonSidebar people={this.state.people} setSource={this.setApiUrl} unlabeled={this.state.unlabeled_toggle} only_unverified={this.state.only_unverified_toggle} onRenamePerson={this.openRenameModal} onMergePerson={this.openMergeModal} reviewFlaggedOnly={this.state.reviewFlaggedOnly} onSelectReviewFlagged={this.selectReviewFlagged} reviewFlaggedUnverifiedOnly={this.state.reviewFlaggedUnverifiedOnly} onSelectReviewFlaggedUnverified={this.selectReviewFlaggedUnverified} possMediaFilter={this.state.possMediaFilter} reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly} onSelectReviewFlaggedNoProposal={this.selectReviewFlaggedNoProposal} showIgnoreReview={this.state.showIgnoreReview} countsLoaded={this.state.counts_fetched} />
+        <ErrorBoundary label='The people list' key='people-sidebar'>
+          <PersonSidebar people={this.state.people} setSource={this.setApiUrl} unlabeled={this.state.unlabeled_toggle} only_unverified={this.state.only_unverified_toggle} onRenamePerson={this.openRenameModal} onMergePerson={this.openMergeModal} reviewFlaggedOnly={this.state.reviewFlaggedOnly} onSelectReviewFlagged={this.selectReviewFlagged} reviewFlaggedUnverifiedOnly={this.state.reviewFlaggedUnverifiedOnly} onSelectReviewFlaggedUnverified={this.selectReviewFlaggedUnverified} possMediaFilter={this.state.possMediaFilter} reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly} onSelectReviewFlaggedNoProposal={this.selectReviewFlaggedNoProposal} showIgnoreReview={this.state.showIgnoreReview} countsLoaded={this.state.counts_fetched} />
+        </ErrorBoundary>
         <ImageScreen
           tab={this.state.tab}
           api_source={this.state.api_source}
@@ -2147,7 +2139,9 @@ class PicasaScreen extends React.Component{
       }
       return (
       <div>
-        <FolderSidebar folders={this.state.folders} setSource={this.setApiUrl} />
+        <ErrorBoundary label='The folder list' key='folder-sidebar'>
+          <FolderSidebar folders={this.state.folders} setSource={this.setApiUrl} />
+        </ErrorBoundary>
         <ImageScreen
           tab={this.state.tab}
           api_source={this.state.api_source}

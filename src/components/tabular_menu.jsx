@@ -1,6 +1,7 @@
 import React, { Component } from 'react'
 import { Menu } from 'semantic-ui-react'
 import ApplicationErrorBell from './applicationErrorBell'
+import ErrorBoundary from './errorBoundary'
 
 export default class MenuExampleTabular extends Component {
   
@@ -135,10 +136,12 @@ export default class MenuExampleTabular extends Component {
         </div>
 
         <div id='ApplicationErrorRemnant' className='contextMenu'>
+          <ErrorBoundary label='Notifications' compact>
           <ApplicationErrorBell
             errors={this.props.applicationErrors || []}
             onDismiss={this.props.onDismissApplicationError}
           />
+          </ErrorBoundary>
         </div>
 
         <div id='LogoutRemnant' className='contextMenu'>
