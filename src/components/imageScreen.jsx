@@ -1,11 +1,8 @@
 import '../css/imageScreen.css';
 import '../css/imageModal.css';
 import axiosInstance from './axios_setup';
-// import ImageObj from './imageObj';
 import React from 'react';
 import store from 'store';
-import { LazyLoadImage } from 'react-lazy-load-image-component';
-// import { LazyLoadImage, trackWindowScroll } from 'react-lazy-load-image-component';
 import Gallery from './gallery'
 import ErrorBoundary from './errorBoundary'
 import { withRetry } from './apiRetry';
@@ -50,7 +47,12 @@ function PersonNameContextWrapper({ children }) {
   );
 }
 
-class ImageScreen extends React.Component{
+// PureComponent (AUDIT.md E2): upload progress, server stats and
+// notifications all live in PicasaScreen's state, and every change there used
+// to re-render this too - and the Gallery under it, with every tile - even
+// though none of its props had changed. Every prop it gets is stable (bound
+// methods, state values), so a shallow compare is safe.
+class ImageScreen extends React.PureComponent{
 
   constructor(props){
     super(props);
@@ -471,45 +473,6 @@ class ImageScreen extends React.Component{
     }))
   }
 
-  errorCallback(msg){
-    console.log(msg)
-  }
-  loadCallback(msg){
-    console.log("Loaded: ", msg)
-  }
-
-  createImage(index, resource_id){
-      var url = store.get('api_url') + '/keyed_image/face_array/?access_key=' 
-        + this.state.access_key + '&id=' + resource_id
-
-      var img = 
-        <LazyLoadImage 
-          // className={this.state.active ? 'img_thumb_active': 'img_thumb'} 
-          className='img_thumb' 
-          src={url} 
-          key={index}
-          effect='blur'
-          // retry={{ count: 10, delay: 2 }}
-          // onError = { () => {this.errorCallback(url) } }
-          // onLoad= { () => {this.loadCallback(url) } }
-          // noLazyLoad={false}
-          // onClick = {this.clickHandler}
-          // onclick = {() console.log("Click!") }
-        />
-        // <Img
-        //   src={url}
-        //   key={index}
-        // />
-      return img
-    }
-
-
-  createUrl( resource_id){
-    var url = store.get('api_url') + '/keyed_image/face_array/?access_key=' 
-        + this.state.access_key + '&id=' + resource_id
-    return url
-  }
-
   // Resolves the currently-selected person by stable id rather than by
   // array position. selectedIndex is only a valid position in `people`
   // at the moment it's set - operations that remove someone from the
@@ -653,6 +616,7 @@ class ImageScreen extends React.Component{
                     videoFaceIds={this.state.videoFaceIds}
                     onHighlightUpdated={this.bumpHighlightVersion}
                     onRecordUndo={this.props.onRecordUndo}
+                    onApiError={this.props.onApiError}
                   />
              </ErrorBoundary>
     }

@@ -1,10 +1,7 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Dropdown} from 'semantic-ui-react';
-import store from 'store';
-import axiosInstance from './axios_setup'
-import { withRetry } from './apiRetry';
-import { assignFaceToPerson } from './faceActions';
+import { sendFacesToPerson, createPersonFromFace } from './faceActions';
+import { negateDeltas } from './countDeltas';
 
 // Plain case-insensitive substring match. This used to build
 // `new RegExp(filterValue, 'gi')` straight from the typed text, so typing
@@ -53,7 +50,6 @@ class MutableSelect extends React.PureComponent{
       visible: true,
       filterValue: '',
       listOrder: 0,
-      opt_len: 100,
       // Whether the dropdown opens above the input instead of below -
       // see updateMenuPosition, called whenever the dropdown opens.
       openUpward: false,
@@ -70,14 +66,12 @@ class MutableSelect extends React.PureComponent{
     // where the portaled menu (see render) should sit on screen.
     this.wrapperRef = React.createRef();
 
-    this.makeSearchList=this.makeSearchList.bind(this)
     this.makeSearchListNew=this.makeSearchListNew.bind(this)
     this.onChange=this.onChange.bind(this)
     this.keyPress=this.keyPress.bind(this)
     this.assignPerson=this.assignPerson.bind(this)
     this.keyDown=this.keyDown.bind(this)
     this.focusInput=this.focusInput.bind(this)
-    this.clickList=this.clickList.bind(this)
     this.updateMenuPosition=this.updateMenuPosition.bind(this)
 
   }
@@ -163,19 +157,6 @@ class MutableSelect extends React.PureComponent{
       menuRect: { left: rect.left, width: rect.width, top: rect.bottom, bottom: window.innerHeight - rect.top },
     })
   }
-
-  // get_unique_list(){
-
-  //   var uniq_selected = [...new Set(this.props.imgsSelected)]
-  //   const thisIdx = uniq_selected.indexOf(this.props.face_id)
-  //   uniq_selected.splice(thisIdx, 1)
-  //   uniq_selected = uniq_selected.concat(this.props.face_id)
-  //   this.props.setHidden()
-  //   this.setState({ignored: true}) 
-  //   this.props.clearImagesSelected()
-
-  //   return uniq_selected
-  // }
 
 // Splits a set of face ids into {video, image} counts, same approach as
 // gallery.jsx's buildCountDeltas' own splitVideoImage - this.props.
@@ -292,92 +273,78 @@ undoRestoresPriorState(){
   return !this.props.ignore_tab && this.props.current_person_id === this.props.unassigned_person_id
 }
 
-// Assign a single face to targetId, independent of the primary
-// face_to_new_person/assign_face_to_person call above. Used for the rest
-// of a bulk selection once the target person id is known.
-confirmFace(faceId, targetId){
-  assignFaceToPerson(faceId, targetId)
-    .then(response => {})
-    .catch(error => {
-      console.log("Error in confirm_proposed", error)
-    })
-}
-
+// The faces leave the grid (get_unique_list hides them) and the sidebar
+// counts move as soon as a person is picked; the request follows. If it
+// fails, both are put back and the error is shown (AUDIT.md M6 - failures
+// used to go only to the console, so tiles and counts claimed success).
+// Undo is recorded once the server has accepted the move, so a failed send
+// never leaves an undo entry behind.
 assignPerson(inputName, api_key, personExists){
-  const uniq_selected = this.props.get_unique_list(this.props.face_id)
-  console.log(uniq_selected)
-  const n = uniq_selected.length
-  const restSelected = uniq_selected.filter(faceId => faceId !== this.props.face_id)
+  const faceIds = this.props.get_unique_list(this.props.face_id)
+  const n = faceIds.length
   // Where these faces are coming FROM - reused both for the source-side
-  // count delta below and, for undo/redo purposes, as the person id to
-  // send them back to if this action gets undone.
-  const priorPersonId = this.sourceCountDelta(uniq_selected).id
+  // count delta and, for undo, as the person to send them back to.
+  const priorPersonId = this.sourceCountDelta(faceIds).id
+  const sourceDeltas = (ids) => [this.sourceCountDelta(ids), ...this.extraSourceDeltas(ids)]
+  const targetDelta = (personId, ids) => ({ id: personId, num_faces: ids.length, num_unverified_faces: ids.length })
+  const facesText = (count) => count === 1 ? 'the face' : `${count} faces`
 
-  this.setState({visible:false})
-  this.setState({value: inputName})
-
-  if (!personExists){
-    var new_person_url = store.get('api_url') + '/faces/' + this.props.face_id + '/face_to_new_person/'
-
-    withRetry(() => axiosInstance.put(new_person_url, { person_name: inputName }))
-      .then(response => {
-        if (response.data.success){
-          const new_id = response.data.new_id
-          this.props.updatePersonList(inputName, new_id, n)
-          this.props.updatePersonCounts && this.props.updatePersonCounts([this.sourceCountDelta(uniq_selected), ...this.extraSourceDeltas(uniq_selected)])
-
-          // face_id itself became the new person via face_to_new_person;
-          // the rest of the bulk selection needs to be assigned to it
-          // explicitly, now that its real id is known.
-          restSelected.forEach(faceId => this.confirmFace(faceId, new_id))
-
-          this.props.onRecordUndo && this.undoRestoresPriorState() && this.props.onRecordUndo({
-            kind: 'assign_to_person',
-            label: `Sent ${n} face${n === 1 ? '' : 's'} to ${inputName}`,
-            faceIds: uniq_selected,
-            context: { priorPersonId, targetPersonId: new_id },
-            // updatePersonList already set the new person's counts
-            // directly (rather than via a delta) - this synthetic target
-            // delta exists only so undo/redo has something symmetric to
-            // negate/reapply against the new person's row.
-            forwardDeltas: [this.sourceCountDelta(uniq_selected), ...this.extraSourceDeltas(uniq_selected), { id: new_id, num_faces: n, num_unverified_faces: n }],
-          })
-        }
-      }).catch(error => {
-        console.log("Error in confirm_proposed", error)
-        this.props.onApiError && this.props.onApiError(`Couldn't create new person "${inputName}" — please try again.`)
-      })
-  }else{
-    const forwardDeltas = [
-      this.sourceCountDelta(uniq_selected),
-      ...this.extraSourceDeltas(uniq_selected),
-      { id: api_key, num_faces: n, num_unverified_faces: n }
-    ]
-    this.props.updatePersonCounts && this.props.updatePersonCounts(forwardDeltas)
-    this.props.onRecordUndo && this.undoRestoresPriorState() && this.props.onRecordUndo({
+  const recordUndo = (targetPersonId, forwardDeltas) => {
+    if (!this.props.onRecordUndo || !this.undoRestoresPriorState()) return
+    this.props.onRecordUndo({
       kind: 'assign_to_person',
       label: `Sent ${n} face${n === 1 ? '' : 's'} to ${inputName}`,
-      faceIds: uniq_selected,
-      context: { priorPersonId, targetPersonId: api_key },
+      faceIds,
+      context: { priorPersonId, targetPersonId },
       forwardDeltas,
     })
+  }
+  const putBack = (ids, appliedDeltas, message) => {
+    if (appliedDeltas.length && this.props.updatePersonCounts) this.props.updatePersonCounts(negateDeltas(appliedDeltas))
+    this.props.onRestoreFaces && this.props.onRestoreFaces(ids)
+    this.props.onApiError && this.props.onApiError(message)
+  }
 
-    assignFaceToPerson(this.props.face_id, api_key)
-      .then(response => {
-        console.log(response)
-      }).catch(error => {
-        console.log("Error in confirm_proposed", error)
-        this.props.onApiError && this.props.onApiError(`Couldn't assign face to "${inputName}" — please try again.`)
+  this.setState({visible: false})
+
+  if (personExists){
+    const forwardDeltas = [...sourceDeltas(faceIds), targetDelta(api_key, faceIds)]
+    this.props.updatePersonCounts && this.props.updatePersonCounts(forwardDeltas)
+    sendFacesToPerson(faceIds, api_key)
+      .then(() => recordUndo(api_key, forwardDeltas))
+      .catch(error => {
+        console.warn('Send to other person failed:', error?.message || error)
+        putBack(faceIds, forwardDeltas, `Couldn't send ${facesText(n)} to "${inputName}". ${n === 1 ? "It's" : "They're"} back in the grid - please try again.`)
       })
-
-    restSelected.forEach(faceId => this.confirmFace(faceId, api_key))
+  }else{
+    // face_to_new_person creates the person from face_id and assigns that
+    // one face; the rest of the selection follows in one bulk request.
+    const rest = faceIds.filter(faceId => faceId !== this.props.face_id)
+    createPersonFromFace(this.props.face_id, inputName)
+      .then(response => {
+        if (!response.data.success) throw new Error('face_to_new_person did not report success')
+        const newId = response.data.new_id
+        // updatePersonList sets the new person's counts outright, so only
+        // the source side needs a delta. The target delta in forwardDeltas
+        // exists so undo/redo has something symmetric to negate/reapply.
+        this.props.updatePersonList(inputName, newId, n)
+        this.props.updatePersonCounts && this.props.updatePersonCounts(sourceDeltas(faceIds))
+        const forwardDeltas = [...sourceDeltas(faceIds), targetDelta(newId, faceIds)]
+        if (rest.length === 0) return recordUndo(newId, forwardDeltas)
+        return sendFacesToPerson(rest, newId)
+          .then(() => recordUndo(newId, forwardDeltas))
+          .catch(error => {
+            console.warn('Send to new person failed:', error?.message || error)
+            putBack(rest, [...sourceDeltas(rest), targetDelta(newId, rest)],
+              `Created "${inputName}" with one face, but couldn't move the other ${rest.length === 1 ? 'one' : rest.length}. ${rest.length === 1 ? "It's" : "They're"} back in the grid - please try again.`)
+          })
+      })
+      .catch(error => {
+        console.warn('Create new person failed:', error?.message || error)
+        putBack(faceIds, [], `Couldn't create new person "${inputName}". ${n === 1 ? 'The face is' : 'The faces are'} back in the grid - please try again.`)
+      })
   }
   this.props.setInvisible()
-}
-
-clickList(event, textValue, api_key){
-  console.log("Clicklist")
-  // this.assignPerson(textValue, api_key, true)
 }
 
 onChange(event){
@@ -440,7 +407,6 @@ keyDown(event){
   if (event.key === "ArrowUp"){
     this.setState({listOrder: Math.max(0, this.state.listOrder - 1)} ) ;
   }
-        // }
 }
 
 
@@ -461,10 +427,6 @@ makeSearchListNew(){
       </div>
     )
   })
-
-  // this.setState({opt_len: optionList.length})
-  //menu transition
-      //mutableMenu
 
   // Portaled straight onto document.body rather than nested in the tile
   // (its old spot, inside .person_select) - a bumped z-index alone
@@ -496,19 +458,12 @@ makeSearchListNew(){
         defaultValue=''
         autoFocus
         ref={this.focusRef}
-        onClick={(e) => {
-          console.log("Click")
-          this.setState({visible: true});
-          this.setState({value: ''})
+        onClick={() => {
+          this.setState({visible: true})
           this.updateMenuPosition()
-        }
-        }
+        }}
         onBlur={() => {this.blur()}}
         onKeyDown={(e)=>{this.keyDown(e)} }
-        // onKeyUp={(e)=>{
-        //   this.setState({listOrder: Math.min(this.state.listOrder - 1, 0)});
-        // }}
-        // ref={(input)=> console.log(input)}
         onChange={(e)=>{this.onChange(e)}}
         onKeyPress={(e) => this.keyPress(e)}
       />
@@ -530,36 +485,10 @@ makeSearchListNew(){
 }
 
 
-  makeSearchList(){
-    return(
-      
-<Dropdown
-          className='person_select'
-          placeholder='Select Person'
-          search
-          selection
-          options={this.props.peopleOptions}
-          searchInput={{ autoFocus: true }}
-          onChange={(event, data) => this.props.onChange(event,data)}
-          noResultsMessage={"Add new person"}
-          // onAdd={console.log("add")}
-          // allowAdditions={true}
-          // hideAdditions={true}
-
-        />
-    )
-  }
-
-
   makeChange(){
     if (this.state.loaded){
       return(
         this.makeSearchListNew()
-          // <form>
-          // <input type='text' value="Clicked" onClick={()=>this.setState({loaded: true}) }/>
-          // </form>
-
-        
       )
     }else{
 

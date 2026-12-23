@@ -9,26 +9,28 @@ import store from 'store';
 import { Helmet } from 'react-helmet';
 
 import MenuExampleTabular from './tabular_menu'
-import { mapWithConcurrency } from './concurrencyPool';
+import { mapWithConcurrency, createLimiter } from './concurrencyPool';
 import FolderSidebar from './folderSidebar'
 import PersonSidebar from './personSidebar'
 import ImageScreen from './imageScreen'
 import ToolsScreen from './toolsScreen'
 import ErrorBoundary from './errorBoundary'
 import { installWindowDropGuard, installBeforeUnloadGuard, unsavedWorkReason } from './pageGuards'
+import { startVisibleRefresh } from './backgroundRefresh'
 import axiosInstance from './axios_setup'
 import { isAuthFailure, takeLastBounceDiagnostic } from './authRedirect';
 import { withRetry } from './apiRetry';
 import { assignFaceToPerson, bulkFaceOperation } from './faceActions';
+import { DELTA_FIELDS, negateDeltas } from './countDeltas';
 import {
-  sha256Hex, isVideoFile, hasAcceptedExtension, uploadSingleShot, initChunkedUpload,
-  uploadChunk, getChunkedStatus, completeChunkedUpload,
+  sha256Hex, sha256OfFile, isVideoFile, isActiveUpload, hasAcceptedExtension, uploadSingleShot,
+  initChunkedUpload, uploadChunk, getChunkedStatus, completeChunkedUpload,
 } from './uploadActions';
 import {
   listWatchedAlbums, createWatchedAlbum, deleteWatchedAlbum,
   initPickerSession, pollPickerSession, completeSession,
 } from './googlePhotosActions';
-import { Message } from 'semantic-ui-react';
+import NoticeStack, { addActionError } from './noticeStack';
 import CircleLoader from "react-spinners/CircleLoader";
 
 // Diagnostic for the three initial-load fetches' catch blocks
@@ -45,8 +47,9 @@ import CircleLoader from "react-spinners/CircleLoader";
 // Django - neither of which would ever show up in Django's own logs, no
 // matter how far back checked). Once this fires again, whatever's logged
 // here is the next real lead.
+// console.warn, not console.log: prod builds strip console.log (vite.config.js).
 function logInitialFetchFailure(label, error){
-  console.log(
+  console.warn(
     `[initial-load] ${label} failed - code=${error?.code ?? 'none'} ` +
     `message=${error?.message ?? 'none'} hasResponse=${!!error?.response} ` +
     `status=${error?.response?.status ?? 'n/a'}`,
@@ -59,10 +62,25 @@ function logInitialFetchFailure(label, error){
 // to not hammer the backend even if the dataset grows a lot.
 const PAGINATION_CONCURRENCY = 5;
 
-// Chunk uploads run in parallel (the backend explicitly allows this -
-// each index writes its own file, no cross-chunk locking) - same
-// concurrency-pool helper and similar cap as pagination above.
-const UPLOAD_CHUNK_CONCURRENCY = 4;
+// Upload queue (AUDIT.md E1). Every dropped file used to start at once -
+// its whole-file checksum plus 4 parallel chunk uploads each - so ten videos
+// meant ten files being read into memory together and 40 requests in
+// flight, sharing the uplink, and the backend's 32 request threads (gunicorn
+// 4 workers x 8 threads) with everything else the app does. Now:
+//  - checksums run one file at a time, in the order files were added;
+//  - every upload request (a chunk, or a whole small file) draws from one
+//    first-come, first-served budget of UPLOAD_MAX_IN_FLIGHT. A file queues
+//    all its chunks at once, so the oldest file's chunks go first and the
+//    next file starts filling slots as the last ones are sent - files finish
+//    in order instead of all crawling along together, with no idle gap;
+//  - the next file's checksum runs while the current one uploads.
+// Chunks of one file can still go in parallel - the backend allows it (each
+// index writes its own file, no cross-chunk locking).
+const UPLOAD_MAX_IN_FLIGHT = 6;
+
+// Upload progress events fire many times a second per file, and each one
+// re-renders the app from the top - at most this often per job (E2).
+const UPLOAD_PROGRESS_MIN_INTERVAL_MS = 250;
 
 // Per-chunk retry budget on any failure (matches the upload spec's own
 // reference implementation) - deliberately not this app's withRetry
@@ -86,24 +104,9 @@ const BULK_CONFIRM_THRESHOLD = 10;
 // items in the Google Photos tab it opened - see that method below.
 const PHOTO_SYNC_POLL_INTERVAL_MS = 3000;
 
-// Every numeric people-count field a delta can touch - see
-// updatePersonCounts and negateDeltas below.
-const COUNT_FIELDS = ['num_faces', 'num_possibilities', 'num_possibilities_video', 'num_possibilities_image', 'num_unverified_faces'];
-
-// Undo applies the exact inverse of whatever deltas an action originally
-// applied; redo re-applies them as-is. Keeping this as a pure negation
-// (rather than recomputing deltas from current state at undo/redo time)
-// is what lets undo/redo work regardless of whether the Gallery instance
-// that originally fired the action is even still mounted.
-export function negateDeltas(deltas){
-  return deltas.map(delta => {
-    const negated = { id: delta.id }
-    for (const field of COUNT_FIELDS){
-      if (delta[field]) negated[field] = -delta[field]
-    }
-    return negated
-  })
-}
+// Re-exported for existing importers; the implementation lives in
+// countDeltas.js so mutableSelect.jsx can use it too.
+export { negateDeltas }
 
 // Sidebar order: case-insensitive by name.
 export function compareNames(a, b){
@@ -411,9 +414,6 @@ class PicasaScreen extends React.Component{
       tab: 'People',
       unlabeled_toggle: false,
       only_unverified_toggle: false,
-      face: false,
-      total: false,
-      t2: false,
       api_id: 0,
       selectedIndex: -100,
       // True only while the sidebar's ".ignore" subordinate row
@@ -520,7 +520,7 @@ class PicasaScreen extends React.Component{
       // upload survives switching to a different tab (Tools unmounts on
       // tab switch, PicasaScreen doesn't) - same reasoning as the undo/
       // redo stack above. Each entry: {id, file, filename, size,
-      // kind: 'single'|'chunked', status: 'hashing'|'uploading'|
+      // kind: 'single'|'chunked', status: 'queued'|'hashing'|'uploading'|
       // 'completed'|'failed', progress (0-1), error, results (server's
       // files[] array), uploadId, chunkSize, totalChunks, receivedChunks
       // (a Set)}. `file` (the real File object) only lives for this
@@ -563,7 +563,7 @@ class PicasaScreen extends React.Component{
       // mounts, per the user's own request: the numbers should already be
       // warm by the time anyone actually clicks into that tab, not fetched
       // fresh on arrival. Kept current via its own background interval
-      // (serverStatsRefreshInterval), same shape as peopleRefreshInterval.
+      // (startVisibleRefresh in componentDidMount), same as the people list.
       serverStats: null,
       serverStatsLoading: true,
       serverStatsError: null,
@@ -579,6 +579,13 @@ class PicasaScreen extends React.Component{
       // history view isn't needed here, this is a "is there anything new"
       // indicator, not an audit log.
       applicationErrors: [],
+
+      // Failed face actions reported by Gallery/MutableSelect/ImageScreen
+      // (their onApiError), shown in the shared notice stack - held here so
+      // a failure is still shown after the Gallery that reported it
+      // unmounts on a person switch. [{id, content, count}], see
+      // noticeStack.jsx's addActionError.
+      actionErrors: [],
     };
           
     // console.log(this.state.param_url)
@@ -660,6 +667,12 @@ class PicasaScreen extends React.Component{
     this.retryUpload = this.retryUpload.bind(this)
     this.dismissUpload = this.dismissUpload.bind(this)
     this.dismissAllUploads = this.dismissAllUploads.bind(this)
+    this.removeQueuedUpload = this.removeQueuedUpload.bind(this)
+    // See UPLOAD_MAX_IN_FLIGHT.
+    this._hashLane = createLimiter(1)
+    this._uploadLane = createLimiter(UPLOAD_MAX_IN_FLIGHT)
+    this._cancelledUploads = new Set()
+    this._uploadProgressAt = {}
 
     this.fetchPhotoWatches = this.fetchPhotoWatches.bind(this)
     this.addWatchedAlbum = this.addWatchedAlbum.bind(this)
@@ -671,6 +684,8 @@ class PicasaScreen extends React.Component{
 
     this.fetchApplicationErrors = this.fetchApplicationErrors.bind(this)
     this.dismissApplicationError = this.dismissApplicationError.bind(this)
+
+    this.reportActionError = this.reportActionError.bind(this)
 
   }
 
@@ -785,48 +800,41 @@ class PicasaScreen extends React.Component{
       return comparison * -1;
     }
 
-    // console.debug("Picasa screen mounted")
-    var next_url = this.state.people_url;
-    while (next_url !== null){
-      // console.log(next_url, next_url !== null)
-      // let data = this.getNames(next_url);
-      // console.log(data)
-      next_url = null
-      // Fast pass first (renders the list + picks up sentinel ids), then
-      // the full counts fetch fills in num_possibilities/etc on top of it
-      // once ready - see fetchPeopleNamesOnly/fetchPeopleList's own
-      // comments. Sequenced via .then() rather than fired in parallel so
-      // the full-counts request doesn't land before state.people even
-      // exists yet.
-      this.fetchPeopleNamesOnly().then(() => this.fetchPeopleList())
-      this.compile_api_list(this.state.dir_url, 'folder_aray').then(
-        (resp) =>{
-          resp.sort(compareDirectories)
-          // console.log("Folder length", resp.length)
-          for (var i = resp.length - 1; i >= 0; i--){
-            if (resp[i].num_images === 0){
-              resp.splice(i, 1)
-            }
+    // Fast pass first (renders the list + picks up sentinel ids), then
+    // the full counts fetch fills in num_possibilities/etc on top of it
+    // once ready - see fetchPeopleNamesOnly/fetchPeopleList's own
+    // comments. Sequenced via .then() rather than fired in parallel so
+    // the full-counts request doesn't land before state.people even
+    // exists yet.
+    this.fetchPeopleNamesOnly().then(() => this.fetchPeopleList())
+    this.compile_api_list(this.state.dir_url, 'folder_aray').then(
+      (resp) =>{
+        resp.sort(compareDirectories)
+        // console.log("Folder length", resp.length)
+        for (var i = resp.length - 1; i >= 0; i--){
+          if (resp[i].num_images === 0){
+            resp.splice(i, 1)
           }
-          // console.log("Folder length after: ", resp.length)
-          // No longer touches the app-wide `loading` flag - see the
-          // params-fetch handler above. The Folders tab gates on
-          // dirs_fetched directly (renderSidebar()), independent of
-          // whether people has finished.
-          this.setState({ folders: resp, dirs_fetched: true })
-
-          console.log(this.state)
         }
-      ).catch((error) => {
-        logInitialFetchFailure('folders', error)
-        // See the params-fetch catch above for why an auth failure
-        // specifically is left alone rather than shown as a server error.
-        if (isAuthFailure(error)) return
-        this.setState({loading: false, loadError: "Couldn't reach the server. Please check your connection and try again."})
-      })
-    }
+        // console.log("Folder length after: ", resp.length)
+        // No longer touches the app-wide `loading` flag - see the
+        // params-fetch handler above. The Folders tab gates on
+        // dirs_fetched directly (renderSidebar()), independent of
+        // whether people has finished.
+        this.setState({ folders: resp, dirs_fetched: true })
 
-    this.peopleRefreshInterval = setInterval(
+      }
+    ).catch((error) => {
+      logInitialFetchFailure('folders', error)
+      // See the params-fetch catch above for why an auth failure
+      // specifically is left alone rather than shown as a server error.
+      if (isAuthFailure(error)) return
+      this.setState({loading: false, loadError: "Couldn't reach the server. Please check your connection and try again."})
+    })
+
+    // Repeats pause while the browser tab is hidden and catch up when it's
+    // shown again (backgroundRefresh.js, AUDIT.md E3).
+    this._stopPeopleRefresh = startVisibleRefresh(
       () => this.fetchPeopleList(),
       PicasaScreen.PEOPLE_REFRESH_INTERVAL_MS
     )
@@ -851,12 +859,12 @@ class PicasaScreen extends React.Component{
       this.fetchApplicationErrors()
     }, PicasaScreen.DEFERRED_FETCH_DELAY_MS)
 
-    this.serverStatsRefreshInterval = setInterval(
+    this._stopServerStatsRefresh = startVisibleRefresh(
       () => this.fetchServerStats(false),
       PicasaScreen.SERVER_STATS_REFRESH_INTERVAL_MS
     )
 
-    this.applicationErrorsRefreshInterval = setInterval(
+    this._stopApplicationErrorsRefresh = startVisibleRefresh(
       this.fetchApplicationErrors,
       PicasaScreen.APPLICATION_ERRORS_REFRESH_INTERVAL_MS
     )
@@ -870,9 +878,9 @@ class PicasaScreen extends React.Component{
   }
 
   componentWillUnmount(){
-    clearInterval(this.peopleRefreshInterval)
-    clearInterval(this.serverStatsRefreshInterval)
-    clearInterval(this.applicationErrorsRefreshInterval)
+    this._stopPeopleRefresh && this._stopPeopleRefresh()
+    this._stopServerStatsRefresh && this._stopServerStatsRefresh()
+    this._stopApplicationErrorsRefresh && this._stopApplicationErrorsRefresh()
     clearTimeout(this.authBounceBannerTimeout)
     clearTimeout(this.deferredFetchesTimeout)
     clearTimeout(this._peopleListInitialRetryTimer)
@@ -921,6 +929,46 @@ class PicasaScreen extends React.Component{
         console.error('Error dismissing application error', error)
         this.fetchApplicationErrors()
       })
+  }
+
+  reportActionError(message){
+    this.setState(prevState => ({ actionErrors: addActionError(prevState.actionErrors, message) }))
+  }
+
+  dismissActionError(id){
+    this.setState(prevState => ({ actionErrors: prevState.actionErrors.filter(notice => notice.id !== id) }))
+  }
+
+  // Everything the notice stack shows, oldest kind first.
+  buildNotices(){
+    const notices = []
+    const { googlePhotosBanner, authBounceBanner, undoError } = this.state
+    if (googlePhotosBanner){
+      notices.push({
+        key: 'google-photos', tone: googlePhotosBanner.type === 'success' ? 'success' : 'error',
+        content: googlePhotosBanner.message, onDismiss: () => this.setState({ googlePhotosBanner: null }),
+      })
+    }
+    if (authBounceBanner){
+      notices.push({
+        key: 'auth-bounce', tone: 'warning', header: 'You were logged out just before this',
+        content: `Reason: ${authBounceBanner.reason}` +
+          (authBounceBanner.detail ? ` (${authBounceBanner.detail})` : '') +
+          ` | Readable cookies at the time: ${authBounceBanner.readableCookieNames.join(', ') || 'none'}` +
+          ` | ${authBounceBanner.timestamp}`,
+        onDismiss: () => this.setState({ authBounceBanner: null }),
+      })
+    }
+    if (undoError){
+      notices.push({ key: 'undo', tone: 'error', header: 'Undo/redo failed', content: undoError, onDismiss: () => this.setState({ undoError: '' }) })
+    }
+    for (const notice of this.state.actionErrors){
+      notices.push({
+        key: notice.id, tone: 'error', header: 'Action failed', content: notice.content, count: notice.count,
+        onDismiss: () => this.dismissActionError(notice.id),
+      })
+    }
+    return notices
   }
 
   // Lifted out of ServerStatsTool itself (same reasoning as uploads/
@@ -1238,12 +1286,6 @@ class PicasaScreen extends React.Component{
 ////////////////////////////////////////
 
 
-  logoutclick = (childData) => {
-    console.log("Logout")
-    store.set('loggedIn', false);
-    window.location = "/login"
-  }
-
   // Each tab remembers its own selection (AUDIT.md M1): leaving People for
   // Tools or Folders and coming back lands on the same person (and .ignore
   // sub-view), and Folders on the same folder - see tabSwitchState.
@@ -1304,7 +1346,6 @@ class PicasaScreen extends React.Component{
   selectReviewFlaggedNoProposal = () => this.selectIgnoreSubview('flaggedNoProposal')
 
   setToggle = (childField) => {
-    console.debug( "Child field: ", childField)
     // 'unlabeled_toggle' and 'only_unverified_toggle' are mutually exclusive -
     // turning one on flips the other off. Both can be off at once.
     const exclusiveToggles = ['unlabeled_toggle', 'only_unverified_toggle']
@@ -1341,10 +1382,6 @@ class PicasaScreen extends React.Component{
         }
         return next
       })
-    }else{
-      this.setState(prevState => ({
-        [childField] : !prevState[childField]
-      }))
     }
   }
 
@@ -1383,7 +1420,7 @@ class PicasaScreen extends React.Component{
         if (!delta) return person
 
         const updated = { ...person }
-        for (const field of ['num_faces', 'num_possibilities', 'num_possibilities_video', 'num_possibilities_image', 'num_unverified_faces', 'num_review_flagged', 'num_review_flagged_video', 'num_review_flagged_image', 'num_review_flagged_unverified', 'num_review_flagged_no_proposal', 'num_ignore_review', 'num_ignore_review_video', 'num_ignore_review_image']){
+        for (const field of DELTA_FIELDS){
           if (delta[field]){
             updated[field] = Math.max(0, (updated[field] || 0) + delta[field])
           }
@@ -1783,15 +1820,15 @@ class PicasaScreen extends React.Component{
     }))
   }
 
-  // Kicks off tracking + the actual upload pipeline for one file - called
+  // Adds one file to the upload queue (see UPLOAD_MAX_IN_FLIGHT) - called
   // once per file dropped/selected, so a multi-file drop gets one
-  // independent job/progress entry per file, all running concurrently.
+  // independent job/progress entry per file.
   async startUpload(file){
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const kind = (isVideoFile(file.name) || file.size > PicasaScreen.UPLOAD_CHUNK_THRESHOLD_BYTES) ? 'chunked' : 'single'
     const job = {
       id, file, filename: file.name, size: file.size, kind,
-      status: 'hashing', progress: 0, error: null, results: null,
+      status: 'queued', progress: 0, error: null, results: null,
       uploadId: null, chunkSize: null, totalChunks: null, receivedChunks: new Set(),
     }
     this.setState(prevState => ({ uploads: [...prevState.uploads, job] }))
@@ -1811,7 +1848,14 @@ class PicasaScreen extends React.Component{
     }
 
     try {
-      const checksum = await sha256Hex(file)
+      const checksum = await this._hashLane(() => {
+        if (this._cancelledUploads.has(id)) return null
+        this.updateUploadJob(id, { status: 'hashing', progress: 0 })
+        return sha256OfFile(file, fraction => this.reportUploadProgress(id, fraction))
+      })
+      if (this._cancelledUploads.has(id)) return
+      // Back to waiting, now for upload slots (see _markUploading).
+      this.updateUploadJob(id, { status: 'queued', progress: 0 })
       if (kind === 'single'){
         await this._runSingleShotUpload(id, file, checksum)
       } else {
@@ -1830,13 +1874,30 @@ class PicasaScreen extends React.Component{
     }
   }
 
+  // Throttled progress update - see UPLOAD_PROGRESS_MIN_INTERVAL_MS.
+  // Reaching 100% always goes through.
+  reportUploadProgress(id, fraction){
+    const now = Date.now()
+    if (fraction < 1 && now - (this._uploadProgressAt[id] || 0) < UPLOAD_PROGRESS_MIN_INTERVAL_MS) return
+    this._uploadProgressAt[id] = now
+    this.updateUploadJob(id, { progress: fraction })
+  }
+
+  // A job shows 'queued' until its first upload request actually starts.
+  _markUploading(id){
+    const job = this.state.uploads.find(j => j.id === id)
+    if (job && job.status !== 'uploading') this.updateUploadJob(id, { status: 'uploading' })
+  }
+
   async _runSingleShotUpload(id, file, checksum){
-    this.updateUploadJob(id, { status: 'uploading', progress: 0 })
-    const response = await uploadSingleShot(file, checksum, (progressEvent) => {
-      if (progressEvent.total){
-        this.updateUploadJob(id, { progress: progressEvent.loaded / progressEvent.total })
-      }
+    const response = await this._uploadLane(() => {
+      if (this._cancelledUploads.has(id)) return null
+      this.updateUploadJob(id, { status: 'uploading', progress: 0 })
+      return uploadSingleShot(file, checksum, (progressEvent) => {
+        if (progressEvent.total) this.reportUploadProgress(id, progressEvent.loaded / progressEvent.total)
+      })
     })
+    if (this._cancelledUploads.has(id)) return
     this.updateUploadJob(id, { status: 'completed', progress: 1, results: response.data })
   }
 
@@ -1874,7 +1935,7 @@ class PicasaScreen extends React.Component{
     }
 
     this.updateUploadJob(id, {
-      status: 'uploading', uploadId, chunkSize, totalChunks,
+      uploadId, chunkSize, totalChunks,
       receivedChunks, progress: receivedChunks.size / totalChunks,
     })
 
@@ -1883,18 +1944,17 @@ class PicasaScreen extends React.Component{
       if (!receivedChunks.has(i)) missingIndices.push(i)
     }
 
-    // Sent in parallel - the backend explicitly allows this (each index
-    // writes its own file, no cross-chunk locking). Each worker catches
-    // its OWN failure rather than letting it propagate straight out of
-    // mapWithConcurrency (which would reject its whole Promise.all on
-    // the first one) - a chunk that's still genuinely failing after every
-    // retry shouldn't orphan sibling chunks that are mid-flight or still
-    // queued behind it; those still complete and are durably received
-    // server-side regardless of what happens to the JS Promise chain
-    // afterward, and a retry (see retryUpload) already knows to skip
-    // whatever's in receivedChunks rather than re-sending it.
+    // Every missing chunk joins the shared upload lane at once, in order
+    // (see UPLOAD_MAX_IN_FLIGHT). Each one catches its OWN failure rather
+    // than letting it reject the whole Promise.all - a chunk that's still
+    // failing after every retry shouldn't orphan sibling chunks that are
+    // mid-flight or still queued behind it; those still complete and are
+    // durably received server-side, and a retry (see retryUpload) already
+    // knows to skip whatever's in receivedChunks rather than re-sending it.
     const chunkFailures = []
-    await mapWithConcurrency(missingIndices, UPLOAD_CHUNK_CONCURRENCY, async (index) => {
+    await Promise.all(missingIndices.map(index => this._uploadLane(async () => {
+      if (this._cancelledUploads.has(id)) return
+      this._markUploading(id)
       const blob = file.slice(index * chunkSize, (index + 1) * chunkSize)
       try {
         await this._uploadChunkWithRetry(uploadId, index, blob)
@@ -1910,7 +1970,8 @@ class PicasaScreen extends React.Component{
           return { ...job, receivedChunks: nextReceived, progress: nextReceived.size / job.totalChunks }
         })
       }))
-    })
+    })))
+    if (this._cancelledUploads.has(id)) return
 
     if (chunkFailures.length > 0){
       const { index, error } = chunkFailures[0]
@@ -1972,6 +2033,13 @@ class PicasaScreen extends React.Component{
     this.setState(prevState => ({ uploads: prevState.uploads.filter(job => job.id !== id) }))
   }
 
+  // Takes a file that hasn't started uploading yet out of the queue. (Once
+  // its first request is out there's no cancel - same as before the queue.)
+  removeQueuedUpload(id){
+    this._cancelledUploads.add(id)
+    this.dismissUpload(id)
+  }
+
   // Only clears finished jobs (completed/failed) - a still-active
   // (hashing/uploading) one keeps running regardless either way (this
   // just stops it from being displayed, not a cancel), but leaving it
@@ -1994,7 +2062,7 @@ class PicasaScreen extends React.Component{
     if (this.state.photoWatchesFetched) return
     listWatchedAlbums()
       .then(response => this.setState({ photoWatches: response.data, photoWatchesFetched: true }))
-      .catch(error => console.log('Failed to fetch watched Google Photos albums', error))
+      .catch(error => console.warn('Failed to fetch watched Google Photos albums', error))
   }
 
   addWatchedAlbum(title){
@@ -2113,6 +2181,7 @@ class PicasaScreen extends React.Component{
           onRetryUpload={this.retryUpload}
           onDismissUpload={this.dismissUpload}
           onDismissAllUploads={this.dismissAllUploads}
+          onRemoveQueuedUpload={this.removeQueuedUpload}
           photoWatches={this.state.photoWatches}
           photoSyncSessions={this.state.photoSyncSessions}
           onFetchPhotoWatches={this.fetchPhotoWatches}
@@ -2172,6 +2241,7 @@ class PicasaScreen extends React.Component{
           reviewFlaggedNoProposalOnly={this.state.reviewFlaggedNoProposalOnly}
           showIgnoreReview={this.state.showIgnoreReview}
           onToggleShowIgnoreReview={this.toggleShowIgnoreReview}
+          onApiError={this.reportActionError}
         />
       </div>
       );
@@ -2213,7 +2283,6 @@ class PicasaScreen extends React.Component{
 
   render() {
 
-    var {history} = this.props;
     return(
 
       
@@ -2233,7 +2302,7 @@ class PicasaScreen extends React.Component{
                 <p>{this.state.loadError}</p>
               </div>
               <button className='logoutButton' onClick={this.retryInitialLoad}>Retry</button>
-              <button className='logoutButton' onClick={this.logoutclick}>Logout</button>
+              <button className='logoutButton' onClick={this.props.onLogout}>Logout</button>
             </div>
           ) : this.state.loading ? (
             <div className='spinBackground'>
@@ -2245,7 +2314,7 @@ class PicasaScreen extends React.Component{
                 loading={this.state.loading}
                 />
               </div>
-              <button className='logoutButton' onClick = {this.logoutclick} >Abort and Logout</button>
+              <button className='logoutButton' onClick={this.props.onLogout}>Abort and Logout</button>
             </div>
             ) : (
             <div>
@@ -2256,9 +2325,6 @@ class PicasaScreen extends React.Component{
                 toggleState={{
                   unlabeled_toggle: this.state.unlabeled_toggle,
                   only_unverified_toggle: this.state.only_unverified_toggle,
-                  face: this.state.face,
-                  total: this.state.total,
-                  t2: this.state.t2,
                 }}
                 canUndo={this.state.undoPointer >= 0 && !this.state.undoBusy}
                 canRedo={this.state.undoPointer < this.state.undoStack.length - 1 && !this.state.undoBusy}
@@ -2266,7 +2332,7 @@ class PicasaScreen extends React.Component{
                 onRedo={this.performRedo}
                 undoLabel={this.state.undoPointer >= 0 ? this.state.undoStack[this.state.undoPointer].label : ''}
                 redoLabel={this.state.undoPointer < this.state.undoStack.length - 1 ? this.state.undoStack[this.state.undoPointer + 1].label : ''}
-                uploadingCount={this.state.uploads.filter(j => j.status === 'hashing' || j.status === 'uploading').length}
+                uploadingCount={this.state.uploads.filter(isActiveUpload).length}
                 applicationErrors={this.state.applicationErrors}
                 onDismissApplicationError={this.dismissApplicationError}
               />
@@ -2274,40 +2340,7 @@ class PicasaScreen extends React.Component{
                 {this.renderSidebar()}
               </div>
 
-              {this.state.googlePhotosBanner && (
-                <Message
-                  positive={this.state.googlePhotosBanner.type === 'success'}
-                  negative={this.state.googlePhotosBanner.type === 'error'}
-                  onDismiss={() => this.setState({ googlePhotosBanner: null })}
-                  content={this.state.googlePhotosBanner.message}
-                  style={{ position: 'fixed', top: 90, right: 20, zIndex: 200, maxWidth: 320 }}
-                />
-              )}
-
-              {this.state.authBounceBanner && (
-                <Message
-                  warning
-                  onDismiss={() => this.setState({ authBounceBanner: null })}
-                  header='You were logged out just before this'
-                  content={
-                    `Reason: ${this.state.authBounceBanner.reason}` +
-                    (this.state.authBounceBanner.detail ? ` (${this.state.authBounceBanner.detail})` : '') +
-                    ` | Readable cookies at the time: ${this.state.authBounceBanner.readableCookieNames.join(', ') || 'none'}` +
-                    ` | ${this.state.authBounceBanner.timestamp}`
-                  }
-                  style={{ position: 'fixed', top: 140, right: 20, zIndex: 200, maxWidth: 420 }}
-                />
-              )}
-
-              {this.state.undoError && (
-                <Message
-                  negative
-                  onDismiss={() => this.setState({ undoError: '' })}
-                  header="Undo/redo failed"
-                  content={this.state.undoError}
-                  style={{ position: 'fixed', top: 90, right: 20, zIndex: 200, maxWidth: 320 }}
-                />
-              )}
+              <NoticeStack notices={this.buildNotices()} />
 
               {this.state.showRenameModal && (
                 <RenameModal
@@ -2354,12 +2387,5 @@ class PicasaScreen extends React.Component{
   }
 }
 
-
-const handleLogout = history => () => {
-  console.log("Logging out")
-  store.remove('loggedIn');
-  // history.push('/login');
-  window.location = "/login"
-};
 
 export default PicasaScreen;

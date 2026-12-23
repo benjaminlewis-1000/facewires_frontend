@@ -1,4 +1,5 @@
 import store from 'store';
+import { createSHA256 } from 'hash-wasm';
 import axiosInstance from './axios_setup';
 
 // Thin wrappers around django_picasa's api/upload_views.py endpoints (see
@@ -33,6 +34,13 @@ export const UPLOAD_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 // single chunk's transfer time doesn't.
 export const UPLOAD_COMPLETE_TIMEOUT_MS = 10 * 60 * 1000;
 
+// A job counts as unfinished (menu-bar indicator, leave-page warning) in
+// any of these. 'queued' means waiting for its turn to checksum or upload.
+export const ACTIVE_UPLOAD_STATUSES = ['queued', 'hashing', 'uploading'];
+export function isActiveUpload(job) {
+  return ACTIVE_UPLOAD_STATUSES.includes(job.status);
+}
+
 export const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'heic', 'heif'];
 export const VIDEO_EXTENSIONS = ['mp4', 'mov', 'mpg', 'avi', 'm2ts', 'mts', 'wmv', '3gp', '3gpp', 'm4v', 'mkv'];
 export const ARCHIVE_EXTENSIONS = ['zip'];
@@ -54,16 +62,46 @@ export function hasAcceptedExtension(filename) {
   return ACCEPTED_EXTENSIONS.includes(extensionOf(filename));
 }
 
-// crypto.subtle is hardware-accelerated - hashing a 1GB file costs
-// roughly 1-3s, negligible next to actual upload time. Safe to call on
-// a whole file (single-shot, or a chunked upload's total-file checksum)
-// or a single chunk's Blob slice.
-export async function sha256Hex(blob) {
-  const buf = await blob.arrayBuffer();
-  const hashBuf = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(hashBuf))
+function toHex(buffer) {
+  return Array.from(new Uint8Array(buffer))
     .map(b => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+// SHA-256 of a Blob read whole into memory. crypto.subtle is hardware-
+// accelerated, but it can't hash a file a piece at a time, so this is only
+// for things that comfortably fit in memory: one chunk (25MB), or a small
+// file - see sha256OfFile.
+export async function sha256Hex(blob) {
+  const buf = await blob.arrayBuffer();
+  return toHex(await crypto.subtle.digest('SHA-256', buf));
+}
+
+// Files above this are checksummed a piece at a time; files at or below it
+// are read whole and use the faster crypto.subtle (only one file is
+// checksummed at a time - see picasaScreen.jsx's upload queue - so this is
+// also the most memory hashing ever holds).
+export const STREAM_HASH_ABOVE_BYTES = 256 * 1024 * 1024;
+export const HASH_PIECE_BYTES = 8 * 1024 * 1024;
+
+// Whole-file SHA-256, as the backend requires before a chunked upload can
+// start (/init/) and checks again at /complete/. Reading a large file whole
+// (file.arrayBuffer()) held all of it in memory, and failed outright for
+// files over about 2GB - which the backend otherwise accepts up to 4GB
+// (AUDIT.md E1). hash-wasm's streaming SHA-256 keeps memory at one 8MB
+// piece however big the file is. onProgress(fraction) is called per piece.
+export async function sha256OfFile(file, onProgress, {
+  streamAboveBytes = STREAM_HASH_ABOVE_BYTES, pieceBytes = HASH_PIECE_BYTES,
+} = {}) {
+  if (file.size <= streamAboveBytes) return sha256Hex(file);
+  const hasher = await createSHA256();
+  hasher.init();
+  for (let offset = 0; offset < file.size; offset += pieceBytes) {
+    const piece = await file.slice(offset, offset + pieceBytes).arrayBuffer();
+    hasher.update(new Uint8Array(piece));
+    if (onProgress) onProgress(Math.min(1, (offset + piece.byteLength) / file.size));
+  }
+  return hasher.digest('hex');
 }
 
 // 'axios-retry': { retries: 0 } disables axiosInstance's own global

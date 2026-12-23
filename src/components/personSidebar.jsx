@@ -35,9 +35,12 @@ function SidebarPersonContextWrapper({ id, name, children }) {
   );
 }
 
-// update parent from child:
-// https://www.codeproject.com/Tips/1215984/Update-State-of-a-Component-from-Another-in-React
-class PersonSidebar extends React.Component {
+// PureComponent (AUDIT.md E2): upload progress, server stats and
+// notifications all live in PicasaScreen's state, and every change there used
+// to re-render this too - for the people list, ~700 rows with their filtering
+// redone - even though none of its props had changed. Every prop it gets is
+// stable (bound methods, state values), so a shallow compare is safe.
+class PersonSidebar extends React.PureComponent {
 
   // Controlled: which person is selected lives in PicasaScreen
   // (props.selectedId, its api_id) and is matched by id - never by row
@@ -280,7 +283,6 @@ class PersonSidebar extends React.Component {
         <button
           className={className}
           onClick = {() =>  this.handleClick(index, value.url, value.id)  }
-          onDrop = {() => {console.log("Dropped on me!")}}
         >
           {namePart}   <span className={countIsPlaceholder ? 'sidebarCountPlaceholder' : ''}>({countText})</span>
         </button>

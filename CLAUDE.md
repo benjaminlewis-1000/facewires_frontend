@@ -59,12 +59,13 @@ changing URLs/environment logic, or consolidate them if doing a larger refactor.
 `MainApp` → `PicasaScreen` (`picasaScreen.jsx`, the real root component) → tab switch between:
 - **People tab:** `PersonSidebar` (list of tagged people) + `ImageScreen` → `Gallery` (grid of face crops)
 - **Folders tab:** `FolderSidebar` (photo folders/albums by year) + `ImageScreen` → `Gallery`
-- **Tools tab:** `ToolsScreen` (`toolsScreen.jsx`, added 2026-08-27) now has one real tool, "Fix Geocoding"
-  (`REAL_TOOLS`, added 2026-09-10), sitting above a visual divider (`.geocodeSidebarDivider`, `sidebar.css`)
-  from the three placeholder mock tools below it (`MOCK_TOOLS` — still pure scaffolding, no props/API
-  calls, one-file-removable as before: delete `toolsScreen.jsx`'s `MOCK_TOOLS` array, its `.map()` in the
-  sidebar, the divider, and the ternary's mock-content branch). Still reuses the existing `.sidebarList`/
-  `.base-state`/`.click-state`/`.screenHeader`/`.imageScreen` classes for both real and mock tools.
+- **Tools tab:** `ToolsScreen` (`toolsScreen.jsx`, added 2026-08-27) lists the real tools (`REAL_TOOLS`)
+  above a divider (`.geocodeSidebarDivider`, `sidebar.css`). Below it, under a "Not built yet" label, are
+  three tool ideas (`PLANNED_TOOLS`: Duplicate Finder, Batch Rename, Export Report), grayed out and not
+  clickable, with what each would do as hover text (2026-12-23, per the user: keep them as visible ideas;
+  they used to open mock screens with fake controls). The last tool opened is remembered across reloads
+  (`store` key `tools_last_tool`, `rememberedToolId`), except Google Photos, which starts locked on every
+  load. Reuses the existing `.sidebarList`/`.base-state`/`.click-state`/`.screenHeader`/`.imageScreen` classes.
   - **Fix Geocoding** (`geocodeReviewTool.jsx`, `css/geocodeReview.css`) reviews/corrects
     `find_nearest_metro()`'s offline "largest place within the nearest radius band" guess
     (`django_picasa`'s `filepopulator/geocode.py`) against each photo's precise reverse-geocoded locality
@@ -640,10 +641,19 @@ its behavior, don't assume this file's history describes what's live.
     endpoints) for anything larger or any video regardless of size
     (`UPLOAD_CHUNK_THRESHOLD_BYTES`, `isVideoFile` - see `uploadActions.js`/
     `picasaScreen.jsx`'s `startUpload`). Every chunk's checksum (and the whole
-    file's, for both paths) is a client-computed SHA-256 (`crypto.subtle`,
-    hardware-accelerated) the server verifies - a real integrity check, not just
-    a formality.
-  - Chunks upload in parallel via the existing `mapWithConcurrency` helper (the
+    file's, for both paths) is a client-computed SHA-256 the server verifies - a
+    real integrity check, not just a formality. Chunks and files up to 256MB use
+    `crypto.subtle` (hardware-accelerated, but whole-buffer only); bigger files
+    are hashed in 8MB pieces with `hash-wasm` (`sha256OfFile`, 2026-12-23), since
+    reading a multi-GB file whole failed outright above ~2GB.
+  - **Upload queue (2026-12-23, AUDIT.md E1):** files checksum one at a time, in
+    the order added, and every upload request (a chunk or a small file) draws
+    from one first-come, first-served budget of 6 (`UPLOAD_MAX_IN_FLIGHT`,
+    `createLimiter` in `concurrencyPool.jsx`), so files go up one after another
+    (the next file's checksum runs while the current one uploads) and the
+    backend's 32 request threads aren't swamped. Waiting files show "Queued" and
+    can be removed until their first request starts.
+  - Chunks of one file still upload in parallel (the
     backend explicitly allows this - no cross-chunk locking) and retry up to 5
     times each on any failure (checksum mismatch included - could be genuine
     transit corruption, not necessarily a deterministic client bug) - deliberately

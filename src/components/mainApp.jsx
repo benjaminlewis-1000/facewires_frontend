@@ -3,7 +3,6 @@ import isLoggedIn from './isLoggedIn';
 import { checkAutheliaSession } from './autheliaCheck';
 import PicasaScreen from './picasaScreen';
 import React from 'react';
-import store from 'store';
 import axiosInstance from './axios_setup';
 import { Helmet } from 'react-helmet';
 import { FRONTEND_URL, AUTHELIA_LOGIN_URL } from './config';
@@ -183,7 +182,6 @@ class MainApp extends React.Component {
 const handleLogout = (history, reason) => () => {
   console.log("Logging out globally via Authelia portal");
   captureBounceDiagnosticForLogout(reason || 'manual-logout', null);
-  store.remove('loggedIn');
 
   // /clean_logout/ kills both the Django session and the Authelia
   // session server-side (forwarding cookies to Authelia's /api/logout,

@@ -1,8 +1,14 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [react()],
+  // Prod builds drop console.log/console.debug calls (AUDIT.md E5): the app
+  // logs heavily - whole people lists, every API response - and every logged
+  // object stays reachable from devtools, so memory grew over a long session.
+  // console.info/warn/error are kept; anything meant to be seen in prod (a
+  // diagnostic) should use console.warn. Dev and tests keep everything.
+  esbuild: command === 'build' ? { pure: ['console.log', 'console.debug'] } : undefined,
   server: {
     port: 3000,
     host: true,
@@ -39,4 +45,4 @@ export default defineConfig({
     // warnings, real failures).
     onConsoleLog: (_log, type) => (type === 'stdout' ? false : undefined),
   },
-});
+}));

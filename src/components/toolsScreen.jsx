@@ -1,4 +1,5 @@
 import React from 'react';
+import store from 'store';
 import GeocodeReviewTool from './geocodeReviewTool';
 import UploadTool from './uploadTool';
 import GooglePhotosTool from './googlePhotosTool';
@@ -10,14 +11,7 @@ import RotationReviewTool from './rotationReviewTool';
 import MediaTimelineTool from './mediaTimelineTool';
 import ErrorBoundary from './errorBoundary';
 
-// The first real tools this tab has had - see CLAUDE.md. Everything
-// below them is still the original mocked scaffolding (names/content all
-// placeholders, no real API calls) - the divider rendered just after
-// REAL_TOOLS in the sidebar (search "geocodeSidebarDivider" below) exists
-// only to visually separate the two; delete it along with MOCK_TOOLS
-// itself whenever the mocks finally go, rather than leaving a lone
-// divider with nothing beneath it.
-const REAL_TOOLS = [
+export const REAL_TOOLS = [
   { id: 'upload', name: 'Upload Photos' },
   { id: 'google-photos', name: 'Google Photos' },
   { id: 'geocode-review', name: 'Fix Geocoding' },
@@ -29,21 +23,32 @@ const REAL_TOOLS = [
   { id: 'media-timeline', name: 'Media Timeline' },
 ];
 
-const MOCK_TOOLS = [
+// Ideas for tools that don't exist yet, listed below the divider grayed out
+// with what they'd do as the hover text (AUDIT.md Q2 - these used to open
+// mock screens with fake controls).
+export const PLANNED_TOOLS = [
   { id: 'duplicate-finder', name: 'Duplicate Finder', blurb: 'Scan the library for likely duplicate photos and review them side by side before deciding what to keep.' },
   { id: 'batch-rename', name: 'Batch Rename', blurb: 'Rename a folder of photos in bulk using a naming pattern, instead of one at a time.' },
   { id: 'export-report', name: 'Export Report', blurb: 'Generate a summary report of people, face counts, and review progress for a given date range.' },
 ];
+
+// The last tool opened, remembered across reloads (AUDIT.md Q3 - Tools always
+// reopened on Upload Photos). Google Photos is never restored: it starts
+// locked on every load (see googlePhotosUnlocked), and reopening straight
+// into it would skip that.
+export const LAST_TOOL_KEY = 'tools_last_tool';
+
+export function rememberedToolId() {
+  const id = store.get(LAST_TOOL_KEY);
+  return id !== 'google-photos' && REAL_TOOLS.some(t => t.id === id) ? id : REAL_TOOLS[0].id;
+}
 
 class ToolsScreen extends React.Component {
 
   constructor(props) {
     super(props);
     this.state = {
-      selectedToolId: REAL_TOOLS[0].id,
-      mockOption: 'option-a',
-      mockCheckboxA: false,
-      mockCheckboxB: true,
+      selectedToolId: rememberedToolId(),
       // Google Photos sync soft-disabled per the user's own call
       // (2026-09-11) - it works fine for a user's own library/fully-added
       // albums, but a "joined, not saved" shared album isn't reliably
@@ -61,9 +66,13 @@ class ToolsScreen extends React.Component {
     }
   }
 
+  selectTool(id, extraState = {}) {
+    this.setState({ selectedToolId: id, ...extraState })
+    store.set(LAST_TOOL_KEY, id)
+  }
+
   render() {
-    const realTool = REAL_TOOLS.find(t => t.id === this.state.selectedToolId)
-    const selectedTool = realTool || MOCK_TOOLS.find(t => t.id === this.state.selectedToolId)
+    const selectedTool = REAL_TOOLS.find(t => t.id === this.state.selectedToolId) || REAL_TOOLS[0]
 
     return (
       <div>
@@ -76,7 +85,7 @@ class ToolsScreen extends React.Component {
                   key={tool.id}
                   className="sidebarToolDisabled"
                   title="Known limitation with shared albums not in your library - double-click to use anyway"
-                  onDoubleClick={() => this.setState({ googlePhotosUnlocked: true, selectedToolId: tool.id })}
+                  onDoubleClick={() => this.selectTool(tool.id, { googlePhotosUnlocked: true })}
                 >
                   {tool.name}
                 </button>
@@ -86,18 +95,20 @@ class ToolsScreen extends React.Component {
               <button
                 key={tool.id}
                 className={this.state.selectedToolId === tool.id ? 'click-state' : 'base-state'}
-                onClick={() => this.setState({ selectedToolId: tool.id })}
+                onClick={() => this.selectTool(tool.id)}
               >
                 {tool.name}
               </button>
             )
           })}
           <div className='geocodeSidebarDivider' />
-          {MOCK_TOOLS.map(tool => (
+          <div className='sidebarSectionLabel'>Not built yet</div>
+          {PLANNED_TOOLS.map(tool => (
             <button
               key={tool.id}
-              className={this.state.selectedToolId === tool.id ? 'click-state' : 'base-state'}
-              onClick={() => this.setState({ selectedToolId: tool.id })}
+              className='sidebarToolDisabled sidebarToolPlanned'
+              aria-disabled='true'
+              title={`${tool.blurb} (Not built yet.)`}
             >
               {tool.name}
             </button>
@@ -137,6 +148,7 @@ class ToolsScreen extends React.Component {
               onRetryUpload={this.props.onRetryUpload}
               onDismissUpload={this.props.onDismissUpload}
               onDismissAllUploads={this.props.onDismissAllUploads}
+              onRemoveQueuedUpload={this.props.onRemoveQueuedUpload}
             />
           ) : this.state.selectedToolId === 'google-photos' ? (
             <GooglePhotosTool
@@ -148,45 +160,7 @@ class ToolsScreen extends React.Component {
               onStartSync={this.props.onStartPhotoSync}
               onDismissSync={this.props.onDismissPhotoSync}
             />
-          ) : (
-          <div style={{ maxWidth: 480, padding: '10px 4px' }}>
-            <p>{selectedTool.blurb}</p>
-
-            <div style={{ margin: '16px 0' }}>
-              <label htmlFor='mockOption' style={{ display: 'block', marginBottom: 4 }}>Mock option</label>
-              <select
-                id='mockOption'
-                value={this.state.mockOption}
-                onChange={(e) => this.setState({ mockOption: e.target.value })}
-              >
-                <option value='option-a'>Option A</option>
-                <option value='option-b'>Option B</option>
-                <option value='option-c'>Option C</option>
-              </select>
-            </div>
-
-            <div style={{ margin: '8px 0' }}>
-              <label>
-                <input
-                  type='checkbox'
-                  checked={this.state.mockCheckboxA}
-                  onChange={(e) => this.setState({ mockCheckboxA: e.target.checked })}
-                />
-                {' '}Mock checkbox A
-              </label>
-            </div>
-            <div style={{ margin: '8px 0' }}>
-              <label>
-                <input
-                  type='checkbox'
-                  checked={this.state.mockCheckboxB}
-                  onChange={(e) => this.setState({ mockCheckboxB: e.target.checked })}
-                />
-                {' '}Mock checkbox B
-              </label>
-            </div>
-          </div>
-          )}
+          ) : null}
           </ErrorBoundary>
         </div>
       </div>

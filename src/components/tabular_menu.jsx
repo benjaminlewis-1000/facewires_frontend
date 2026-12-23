@@ -50,19 +50,7 @@ export default class MenuExampleTabular extends Component {
   render() {
     const { activeItem } = this.state
 
-    var peopleState = 'menu_hidden'
-    var folderState = 'menu_hidden'
-    var toolsState = 'menu_hidden'
-    
-    if ( activeItem === 'Tools'){
-      toolsState = 'menu_visible'
-    }
-    if ( activeItem === 'Folders'){
-      folderState = 'menu_visible'
-    }
-    if ( activeItem === 'People'){
-      peopleState = 'menu_visible'
-    }
+    const peopleState = activeItem === 'People' ? 'menu_visible' : 'menu_hidden'
 
     return (
     <div className = 'menu'>
@@ -95,15 +83,6 @@ export default class MenuExampleTabular extends Component {
 
         <div id='PeopleRemnant' className={`contextMenu ${peopleState}`}>
           {this.createTabToggle('Only Unverified Faces', 'only_unverified_toggle', 'People')}
-        </div>
-
-        <div id='FolderRemnant' className={`contextMenu ${folderState}`}>
-          {this.createTabToggle('Faces', 'face', 'Folders')}
-        </div>
-
-        <div id='ToolRemnant' className={`contextMenu ${toolsState}`}>
-          {this.createTabToggle('Tolta', 'total', 'Tools')}
-          {this.createTabToggle('t2', 't2', 'Tools')}
         </div>
 
         {/* Always visible regardless of tab, same as UndoRedoRemnant right

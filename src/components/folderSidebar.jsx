@@ -5,7 +5,8 @@ import '../css/folderList.css'
 // (props.selectedId) and is matched by id, so it survives tab switches
 // (AUDIT.md M1). On mount, if nothing valid is selected yet (a first visit
 // to this tab, or the remembered folder is gone), it selects the first one.
-class FolderSidebar extends React.Component{
+// PureComponent for the same reason as PersonSidebar (AUDIT.md E2).
+class FolderSidebar extends React.PureComponent{
 
   componentDidMount() {
     const folders = this.props.folders

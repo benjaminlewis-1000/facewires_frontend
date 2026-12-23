@@ -27,6 +27,26 @@
   color: #999;
 }
 
+.uploadResumeNote{
+  font-size: 11px;
+  color: #888;
+  max-width: 460px;
+  margin: 8px auto 0 !important;
+}
+
+.uploadJobQueued{
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  color: #888;
+  font-style: italic;
+}
+
+.uploadJobQueued button{
+  font-size: 11px;
+  font-style: normal;
+}
+
 .uploadJobListHeader{
   display: flex;
   justify-content: flex-end;

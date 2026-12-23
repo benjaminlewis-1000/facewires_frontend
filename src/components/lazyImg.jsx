@@ -127,6 +127,7 @@ class LazyImage extends React.PureComponent {
       clearImagesSelected={this.props.clearImagesSelected}
       // get_unique_list={this.get_unique_list}
       onApiError={this.handleMutableSelectError}
+      onRestoreFaces={this.props.onRestoreFaces}
     />;
       
     // "Ignore review" tiles (2026-11-16) - a flagged .ignore face's

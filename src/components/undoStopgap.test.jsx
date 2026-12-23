@@ -98,14 +98,17 @@ function renderSelect(props = {}) {
 }
 
 describe('Send to other person (undo stopgap)', () => {
-  it('is undoable when the face came from the Unassigned tab', () => {
+  const BULK = /\/faces\/bulk_operation\/$/;
+
+  it('is undoable when the face came from the Unassigned tab', async () => {
     const api = mockApi();
-    api.onPatch(/assign_face_to_person\/$/).reply(200, { success: true });
+    api.onPatch(BULK).reply(200, {});
     const { select, onRecordUndo } = renderSelect({ current_person_id: UNASSIGNED, type: 'unassigned_tab' });
 
     select.assignPerson('Bob', BOB, true);
 
-    expect(onRecordUndo).toHaveBeenCalledTimes(1);
+    // Recorded once the server has accepted the move (AUDIT.md M6).
+    await waitFor(() => expect(onRecordUndo).toHaveBeenCalledTimes(1));
     expect(onRecordUndo.mock.calls[0][0]).toMatchObject({
       kind: 'assign_to_person', faceIds: [101],
       context: { priorPersonId: UNASSIGNED, targetPersonId: BOB },
@@ -116,13 +119,15 @@ describe('Send to other person (undo stopgap)', () => {
     ['a suggested face on Alice\'s gallery', { current_person_id: ALICE, type: 'proposed' }],
     ['a confirmed face on Alice\'s gallery', { current_person_id: ALICE, type: 'defined' }],
     ['a candidate on the .ignore tab', { current_person_id: IGNORE, ignore_tab: true, type: 'proposed' }],
-  ])('is not undoable for %s', (_label, props) => {
+  ])('is not undoable for %s', async (_label, props) => {
     const api = mockApi();
-    api.onPatch(/assign_face_to_person\/$/).reply(200, { success: true });
+    api.onPatch(BULK).reply(200, {});
     const { select, onRecordUndo } = renderSelect(props);
 
     select.assignPerson('Bob', BOB, true);
 
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    await new Promise(resolve => setTimeout(resolve, 0));
     expect(onRecordUndo).not.toHaveBeenCalled();
   });
 });

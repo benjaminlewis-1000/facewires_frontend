@@ -1,3 +1,5 @@
+import { isActiveUpload } from './uploadActions';
+
 // Window-level guards that keep the SPA from being navigated away from while
 // it's holding work only this tab knows about (in-flight uploads, a merge,
 // an undo). Installed by PicasaScreen on mount; each returns its uninstaller.
@@ -28,7 +30,7 @@ export function installWindowDropGuard(target = window) {
 // AUDIT.md Q10: why leaving right now would lose something, or null if it
 // wouldn't. Takes the relevant slice of PicasaScreen's state.
 export function unsavedWorkReason({ uploads, mergeSubmitting, undoBusy }) {
-  const active = (uploads || []).filter(job => job.status === 'hashing' || job.status === 'uploading').length;
+  const active = (uploads || []).filter(isActiveUpload).length;
   if (active) return `${active} upload${active === 1 ? ' is' : 's are'} still running`;
   if (mergeSubmitting) return 'a merge is still running';
   if (undoBusy) return 'an undo/redo is still running';

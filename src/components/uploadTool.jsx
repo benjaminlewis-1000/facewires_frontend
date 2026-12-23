@@ -58,7 +58,7 @@ class UploadTool extends React.Component {
   }
 
   renderJob(job) {
-    const { onRetryUpload, onDismissUpload } = this.props;
+    const { onRetryUpload, onDismissUpload, onRemoveQueuedUpload } = this.props;
     return (
       <div key={job.id} className="uploadJobRow">
         <div className="uploadJobHeader">
@@ -67,11 +67,20 @@ class UploadTool extends React.Component {
           {job.kind === 'chunked' && <span className="uploadJobKind">chunked</span>}
         </div>
 
+        {job.status === 'queued' && (
+          <div className="uploadJobQueued">
+            <span>Queued{job.progress > 0 ? ` (${Math.round(job.progress * 100)}% already uploaded)` : ''}</span>
+            {onRemoveQueuedUpload && <button onClick={() => onRemoveQueuedUpload(job.id)}>Remove</button>}
+          </div>
+        )}
+
         {(job.status === 'hashing' || job.status === 'uploading') && (
           <div className="uploadProgressTrack">
             <div className="uploadProgressFill" style={{ width: `${Math.round(job.progress * 100)}%` }} />
             <span className="uploadProgressLabel">
-              {job.status === 'hashing' ? 'Checksumming…' : `${Math.round(job.progress * 100)}%`}
+              {job.status === 'hashing'
+                ? `Checksumming…${job.progress > 0 ? ` ${Math.round(job.progress * 100)}%` : ''}`
+                : `${Math.round(job.progress * 100)}%`}
             </span>
           </div>
         )}
@@ -118,6 +127,10 @@ class UploadTool extends React.Component {
           <p>Drag and drop photos, videos, or a .zip here</p>
           <p>or click to choose files</p>
           <p className="uploadAcceptedTypes">{ACCEPTED_EXTENSIONS.map(e => `.${e}`).join(', ')}</p>
+          <p className="uploadResumeNote">
+            Files upload one after another. If this page closes partway through, add the same
+            files again within 48 hours - videos and other large files pick up where they left off.
+          </p>
           <input
             ref={this.fileInputRef}
             type="file"

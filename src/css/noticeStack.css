@@ -1,0 +1,21 @@
+/* See noticeStack.jsx. Above the image viewer (z-index 100) and level with
+   the menu bar, same as the individual notices it replaces. */
+.noticeStack {
+  position: fixed;
+  top: 90px;
+  right: 20px;
+  z-index: 200;
+  width: 360px;
+  max-width: calc(100vw - 40px);
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Semantic's Message carries its own vertical margins; the gap above does
+   the spacing here. */
+.noticeStack .ui.message {
+  margin: 0;
+}

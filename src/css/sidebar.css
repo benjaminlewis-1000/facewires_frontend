@@ -104,6 +104,20 @@ https://stackoverflow.com/questions/2836827/how-do-you-add-a-scroll-bar-to-a-div
   background-color: #DDDDDD;
 }
 
+/* Tools sidebar: heading over the grayed-out "not built yet" tool ideas
+   (toolsScreen.jsx's PLANNED_TOOLS). */
+.sidebarSectionLabel{
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #aaa;
+  padding: 2px 15px 4px;
+}
+
+.sidebarList button.sidebarToolPlanned{
+  cursor: help;
+}
+
 .sidebarTotalUnverified{
   padding: 4px 15px;
   cursor: default;

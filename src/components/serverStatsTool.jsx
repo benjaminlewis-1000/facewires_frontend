@@ -102,7 +102,6 @@ function ServerStatsTool({ stats, loading, loadError, onRetry, onRefresh }) {
   // screen, same as an unattended background refresh failing silently.
   const [refreshing, setRefreshing] = useState(false)
 
-  if (loading && !stats) return <p>Loading server stats&hellip;</p>
   if (loadError && !stats) {
     return (
       <div>
@@ -111,6 +110,9 @@ function ServerStatsTool({ stats, loading, loadError, onRetry, onRefresh }) {
       </div>
     )
   }
+  // Nothing to show yet - covers the moment before the first fetch has even
+  // started, not only while it's in flight.
+  if (!stats) return <p>Loading server stats&hellip;</p>
 
   const handleRefreshClick = () => {
     setRefreshing(true)

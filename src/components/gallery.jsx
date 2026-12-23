@@ -287,7 +287,7 @@ class Gallery extends React.Component{
       itemsVersion: 0,
       errorMessage: null,
       modalOpen: false,
-      modalURL: "https://cdn.pixabay.com/photo/2016/05/24/16/48/mountains-1412683__340.png",
+      modalURL: null,
       // The face (or, on Folders, image) id the viewer is showing; null when
       // closed. Deliberately the id, not its itemsRef position - see
       // modalIndex() for why (AUDIT.md M4). Paging and hotkeys work out the
@@ -382,7 +382,14 @@ class Gallery extends React.Component{
     // function prop on every render defeated that memoization for every
     // tile, every render (worse on the Ignore/Unassigned tabs, where each
     // tile mounts a MutableSelect instead of a plain button).
-    this.handleApiError = (msg) => this.setState({ errorMessage: msg })
+    // Goes to PicasaScreen's shared notice stack when it's wired up
+    // (AUDIT.md Q4), so a failure is still shown after this Gallery
+    // unmounts on a person switch; the local banner is only a fallback.
+    this.handleApiError = (msg) => {
+      if (this.props.onApiError) this.props.onApiError(msg)
+      else this.setState({ errorMessage: msg })
+    }
+    this.restoreFaces = this.restoreFaces.bind(this)
   }
 
   // Builds itemsRef/_typeById from img_ids/poss_ids - see the constructor
@@ -1671,10 +1678,6 @@ class Gallery extends React.Component{
     }
   }
 
-  onDrop(event){
-    console.log("Drop")
-  }
-
   // Used to debounce single-click selection against double-click-to-open,
   // by delaying every single click up to 250ms to see whether a second one
   // followed - meaning every click's visual highlight lagged behind the
@@ -2064,6 +2067,13 @@ class Gallery extends React.Component{
   // gallery's loaded item list. Returns false (does nothing) if any id
   // isn't in itemsRef at all - the caller falls back to a full refresh
   // in that case, since there'd be nothing loaded here to reveal.
+  // A failed "send to other person" puts its faces back in the grid
+  // (mutableSelect.jsx's assignPerson, AUDIT.md M6).
+  restoreFaces(faceIds){
+    const restored = new Set(faceIds)
+    this.setState(prevState => ({ hidden: prevState.hidden.filter(id => !restored.has(id)) }))
+  }
+
   applyUndoRedoPatch(faceIds, hide){
     if (!faceIds.every(id => id in this._idToIndex)) return false
     this.setState(prevState => ({
@@ -2125,6 +2135,7 @@ class Gallery extends React.Component{
       get_unique_list: this.get_unique_list,
       api_action: this.api_action,
       onApiError: this.handleApiError,
+      onRestoreFaces: this.restoreFaces,
       setHidden: this.setHidden,
       onClick: this.clickHandler,
       onDoubleClick: this.doubleClickHandler,
@@ -2194,12 +2205,14 @@ class Gallery extends React.Component{
               &#8592;
             </button>
           )}
-          <img
-            src={this.state.modalURL}
-            alt="Full size"
-            className='modalImage'
-            crossOrigin='use-credentials'
-          />
+          {this.state.modalURL && (
+            <img
+              src={this.state.modalURL}
+              alt="Full size"
+              className='modalImage'
+              crossOrigin='use-credentials'
+            />
+          )}
           {this.props.tab === 'Folders' && (
             <button
               className='modalNavButton next'
@@ -2244,6 +2257,7 @@ class Gallery extends React.Component{
                   imgsSelected={this.state.imgsSelected}
                   clearImagesSelected={this.clearImagesSelected}
                   onApiError={this.handleApiError}
+                  onRestoreFaces={this.restoreFaces}
                 />
               </div>
             ) : (
