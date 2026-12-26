@@ -264,37 +264,34 @@ extraSourceDeltas(ids){
   return [{ id: this.props.ignore_person_id, num_review_flagged: -n, num_review_flagged_video: -video, num_review_flagged_image: -image }]
 }
 
-// Stopgap for AUDIT.md H1: undo re-assigns faces to priorPersonId, which
-// only restores the original state for faces taken off the Unassigned tab.
-// From anywhere else it confirms a merely-suggested face to that person,
-// declares a .ignore candidate to .ignore, or un-verifies a verified face
-// (django_picasa_dev's test_undo_reversals.py) - so those aren't recorded.
-undoRestoresPriorState(){
-  return !this.props.ignore_tab && this.props.current_person_id === this.props.unassigned_person_id
-}
-
 // The faces leave the grid (get_unique_list hides them) and the sidebar
 // counts move as soon as a person is picked; the request follows. If it
 // fails, both are put back and the error is shown (AUDIT.md M6 - failures
 // used to go only to the console, so tiles and counts claimed success).
 // Undo is recorded once the server has accepted the move, so a failed send
-// never leaves an undo entry behind.
+// never leaves an undo entry behind. Undo puts every face back exactly as
+// it was - suggestions, verification and all - from any tab (AUDIT.md H1,
+// 2026-12-26; it used to just send the faces back to the person they came
+// from, which only round-tripped from the Unassigned tab).
 assignPerson(inputName, api_key, personExists){
   const faceIds = this.props.get_unique_list(this.props.face_id)
   const n = faceIds.length
-  // Where these faces are coming FROM - reused both for the source-side
-  // count delta and, for undo, as the person to send them back to.
+  // Where these faces are coming FROM - the source-side count delta, and
+  // the gallery undo shows them in again.
   const priorPersonId = this.sourceCountDelta(faceIds).id
   const sourceDeltas = (ids) => [this.sourceCountDelta(ids), ...this.extraSourceDeltas(ids)]
   const targetDelta = (personId, ids) => ({ id: personId, num_faces: ids.length, num_unverified_faces: ids.length })
   const facesText = (count) => count === 1 ? 'the face' : `${count} faces`
 
-  const recordUndo = (targetPersonId, forwardDeltas) => {
-    if (!this.props.onRecordUndo || !this.undoRestoresPriorState()) return
+  // tokens: the undo_token of each request that moved these faces, in order.
+  const recordUndo = (targetPersonId, ids, forwardDeltas, tokens) => {
+    const undoTokens = tokens.filter(Boolean)
+    if (!this.props.onRecordUndo || undoTokens.length === 0) return
     this.props.onRecordUndo({
       kind: 'assign_to_person',
-      label: `Sent ${n} face${n === 1 ? '' : 's'} to ${inputName}`,
-      faceIds,
+      label: `Sent ${ids.length} face${ids.length === 1 ? '' : 's'} to ${inputName}`,
+      faceIds: ids,
+      undoTokens,
       context: { priorPersonId, targetPersonId },
       forwardDeltas,
     })
@@ -311,7 +308,7 @@ assignPerson(inputName, api_key, personExists){
     const forwardDeltas = [...sourceDeltas(faceIds), targetDelta(api_key, faceIds)]
     this.props.updatePersonCounts && this.props.updatePersonCounts(forwardDeltas)
     sendFacesToPerson(faceIds, api_key)
-      .then(() => recordUndo(api_key, forwardDeltas))
+      .then(reply => recordUndo(api_key, faceIds, forwardDeltas, [reply && reply.undo_token]))
       .catch(error => {
         console.warn('Send to other person failed:', error?.message || error)
         putBack(faceIds, forwardDeltas, `Couldn't send ${facesText(n)} to "${inputName}". ${n === 1 ? "It's" : "They're"} back in the grid - please try again.`)
@@ -330,13 +327,19 @@ assignPerson(inputName, api_key, personExists){
         this.props.updatePersonList(inputName, newId, n)
         this.props.updatePersonCounts && this.props.updatePersonCounts(sourceDeltas(faceIds))
         const forwardDeltas = [...sourceDeltas(faceIds), targetDelta(newId, faceIds)]
-        if (rest.length === 0) return recordUndo(newId, forwardDeltas)
+        // Undo moves the faces back; the new person stays, empty (and so
+        // hidden from the sidebar) - there's no way to delete a person yet.
+        const firstToken = response.data.undo_token
+        if (rest.length === 0) return recordUndo(newId, faceIds, forwardDeltas, [firstToken])
         return sendFacesToPerson(rest, newId)
-          .then(() => recordUndo(newId, forwardDeltas))
+          .then(reply => recordUndo(newId, faceIds, forwardDeltas, [firstToken, reply && reply.undo_token]))
           .catch(error => {
             console.warn('Send to new person failed:', error?.message || error)
             putBack(rest, [...sourceDeltas(rest), targetDelta(newId, rest)],
               `Created "${inputName}" with one face, but couldn't move the other ${rest.length === 1 ? 'one' : rest.length}. ${rest.length === 1 ? "It's" : "They're"} back in the grid - please try again.`)
+            // The one face that did move can still be undone.
+            const first = [this.props.face_id]
+            recordUndo(newId, first, [...sourceDeltas(first), targetDelta(newId, first)], [firstToken])
           })
       })
       .catch(error => {

@@ -20,7 +20,7 @@ import { startVisibleRefresh } from './backgroundRefresh'
 import axiosInstance from './axios_setup'
 import { isAuthFailure, takeLastBounceDiagnostic } from './authRedirect';
 import { withRetry } from './apiRetry';
-import { bulkFaceOperation, sendFacesToPerson } from './faceActions';
+import { restoreFaceState, faceRequestsInFlight, whenFaceRequestsSettle } from './faceActions';
 import { DELTA_FIELDS, negateDeltas } from './countDeltas';
 import {
   sha256Hex, sha256OfFile, isVideoFile, isActiveUpload, hasAcceptedExtension, uploadSingleShot,
@@ -89,9 +89,17 @@ const UPLOAD_PROGRESS_MIN_INTERVAL_MS = 250;
 // client bug), same as any other transient failure.
 const UPLOAD_CHUNK_MAX_ATTEMPTS = 5;
 
-// How many undo/redo entries to keep. Bookkeeping is light (each entry is
-// just a handful of ids/numbers) so 20 is generous rather than tight.
+// How many undo/redo entries to keep. Each holds its faces' ids and the
+// server's undo bundle (compressed, roughly 50-100 bytes a face), so even
+// 20 large actions stay a few MB at most.
 const MAX_UNDO_HISTORY = 20;
+
+// After an undo/redo that left some faces alone, the sidebar counts are
+// re-read from the server - after this long, since the server caches the
+// people list for 25s (django_picasa_dev PersonListView
+// PERSON_LIST_CACHE_TTL_SECONDS) and an immediate re-read could get the
+// counts from before the undo.
+export const UNDO_RECOUNT_DELAY_MS = 30000;
 
 // Undoing/redoing an action that touches more than this many faces asks
 // for confirmation first - a misclick both doing and then undoing
@@ -461,18 +469,19 @@ class PicasaScreen extends React.Component{
       mergeSubmitting: false,
       mergeProgress: { done: 0, total: 0 },
 
-      // Undo/redo history for face actions (send-to-other-person,
-      // send-to-ignore, confirm) - see CLAUDE.md and pushUndoable/
-      // performUndo/performRedo below. Deliberately plain in-memory
-      // state, not persisted to the `store` localStorage helper this
-      // app uses elsewhere - replaying an undo against faces that moved
-      // some other way since the tab was last open (another session, or
-      // the 10-minute background reconciliation) is worse than just
-      // losing the history on reload.
+      // Undo/redo history for face actions (every bulk action and
+      // send-to-other-person) - see CLAUDE.md and pushUndoable/
+      // stepUndoHistory below. Deliberately plain in-memory state, not
+      // persisted to the `store` localStorage helper this app uses
+      // elsewhere: the user only needs fairly immediate undo, and the
+      // server refuses bundles more than a day old anyway.
       undoStack: [],
       undoPointer: -1,
       undoBusy: false,
       undoError: '',
+      // Shown when an undo/redo left some faces alone because they'd
+      // changed since.
+      undoNotice: '',
       // Bumped on every undo/redo so ImageScreen re-fetches the
       // currently-displayed gallery, in case it was affected - see
       // imageScreen.jsx's componentDidUpdate.
@@ -884,6 +893,7 @@ class PicasaScreen extends React.Component{
     clearTimeout(this.authBounceBannerTimeout)
     clearTimeout(this.deferredFetchesTimeout)
     clearTimeout(this._peopleListInitialRetryTimer)
+    clearTimeout(this._undoRecountTimer)
     document.removeEventListener("keydown", this._handleUndoRedoKeyDown)
     this._uninstallDropGuard && this._uninstallDropGuard()
     this._uninstallBeforeUnloadGuard && this._uninstallBeforeUnloadGuard()
@@ -942,7 +952,7 @@ class PicasaScreen extends React.Component{
   // Everything the notice stack shows, oldest kind first.
   buildNotices(){
     const notices = []
-    const { googlePhotosBanner, authBounceBanner, undoError } = this.state
+    const { googlePhotosBanner, authBounceBanner, undoError, undoNotice } = this.state
     if (googlePhotosBanner){
       notices.push({
         key: 'google-photos', tone: googlePhotosBanner.type === 'success' ? 'success' : 'error',
@@ -961,6 +971,9 @@ class PicasaScreen extends React.Component{
     }
     if (undoError){
       notices.push({ key: 'undo', tone: 'error', header: 'Undo/redo failed', content: undoError, onDismiss: () => this.setState({ undoError: '' }) })
+    }
+    if (undoNotice){
+      notices.push({ key: 'undo-partial', tone: 'warning', header: 'Some faces were left as they are', content: undoNotice, onDismiss: () => this.setState({ undoNotice: '' }) })
     }
     for (const notice of this.state.actionErrors){
       notices.push({
@@ -1647,12 +1660,14 @@ class PicasaScreen extends React.Component{
   }
 
   // Records one undoable action. Called from gallery.jsx's runBulkOperation
-  // (send-to-ignore, confirm) and mutableSelect.jsx's assignPerson
+  // (every bulk action) and mutableSelect.jsx's assignPerson
   // (send-to-other-person), each of which already builds a single
   // faceIds array covering its whole selection/row before calling this -
   // so one user action (even a 47-face "confirm row" click) is always
-  // exactly one history entry, never one per face.
+  // exactly one history entry, never one per face. A record is
+  // {kind, label, faceIds, undoTokens, context, forwardDeltas}.
   pushUndoable(record){
+    this._historyVersion = (this._historyVersion || 0) + 1
     this.setState(prevState => {
       const truncated = prevState.undoStack.slice(0, prevState.undoPointer + 1)
       let undoStack = truncated.concat([{ ...record, id: `${Date.now()}-${Math.random()}` }])
@@ -1678,29 +1693,17 @@ class PicasaScreen extends React.Component{
     this.setState(prevState => ({ showIgnoreReview: !prevState.showIgnoreReview }))
   }
 
-  // Fires the actual reversing (or, for redo, re-applying) API call(s) for
-  // one action record. Shared by performUndo/performRedo below - `reverse`
-  // picks which direction, since the two are otherwise identical shapes
-  // (apply a count delta, fire a call, roll back on failure).
+  // Fires the undo (reverse) or redo call for one action record: its undo
+  // bundles go back to /faces/restore/, which puts each face back exactly
+  // as it was before (or after) the action - only if nothing about it has
+  // changed since (AUDIT.md H1, 2026-12-26). It used to fire some other
+  // action as the "reverse" (send to ignore was undone with a hard ignore,
+  // confirm with "remove from person"), which damaged the faces.
   runUndoRedoCall(record, reverse){
-    switch (record.kind){
-      case 'assign_to_person': {
-        // One bulk request (the same associate_person as the per-face
-        // assign_face_to_person), so it queues behind any bulk action still
-        // in flight instead of racing it.
-        const targetId = reverse ? record.context.priorPersonId : record.context.targetPersonId
-        return sendFacesToPerson(record.faceIds, targetId)
-      }
-      case 'close_unassigned':
-        return bulkFaceOperation(reverse ? 'close_ignored' : 'close_unassigned', record.faceIds, record.context.currentPersonId)
-      case 'confirm_proposed':
-        // Reverse is close_assigned - see gallery.jsx's runBulkOperation
-        // for why this is safe to fire now (the backend bug that used to
-        // make this a silent no-op on an already-declared face is fixed).
-        return bulkFaceOperation(reverse ? 'close_assigned' : 'confirm_proposed', record.faceIds, record.context.currentPersonId)
-      default:
-        return Promise.reject(new Error(`Unknown undo record kind: ${record.kind}`))
+    if (!record.undoTokens || record.undoTokens.length === 0){
+      return Promise.reject(new Error(`Undo record has no undo bundle: ${record.label}`))
     }
+    return restoreFaceState(record.undoTokens, reverse ? 'undo' : 'redo')
   }
 
   // Attempts the fast, no-refetch path for reflecting an undo/redo in the
@@ -1712,82 +1715,103 @@ class PicasaScreen extends React.Component{
   // full-refresh fallback is the only correct option.
   //
   // The gallery to patch is always whichever person's gallery the action
-  // was ORIGINALLY fired from - context.currentPersonId for
-  // close_unassigned/confirm_proposed (recorded directly, gallery.jsx's
-  // runBulkOperation), or context.priorPersonId for assign_to_person
-  // (mutableSelect.jsx's sourceCountDelta always resolves to
-  // current_person_id too, just under a different field name - see
-  // CLAUDE.md). Every one of these kinds already hides the affected
-  // faces from that exact gallery immediately via setHidden when the
-  // action first fires (for live, non-undo use) - so reversing that is
-  // just as simple as un-hiding them again, and redoing is re-hiding,
-  // PROVIDED you're still looking at that same gallery and it hasn't
-  // unmounted/refetched since.
-  tryGalleryVisibilityPatch(record, hide){
+  // was ORIGINALLY fired from - context.currentPersonId for bulk actions
+  // (recorded directly, gallery.jsx's runBulkOperation), or
+  // context.priorPersonId for assign_to_person (mutableSelect.jsx's
+  // sourceCountDelta always resolves to current_person_id too, just under
+  // a different field name - see CLAUDE.md). Every one of these kinds
+  // already hides the affected faces from that exact gallery immediately
+  // via setHidden when the action first fires (for live, non-undo use) -
+  // so reversing that is just as simple as un-hiding them again, and
+  // redoing is re-hiding, PROVIDED you're still looking at that same
+  // gallery and it hasn't unmounted/refetched since. faceIds: the faces
+  // the undo/redo actually moved.
+  tryGalleryVisibilityPatch(record, faceIds, hide){
     const galleryPersonId = record.kind === 'assign_to_person'
       ? record.context.priorPersonId
       : record.context.currentPersonId
     const gallery = this.galleryRef.current
     if (!gallery || gallery.props.current_person_id !== galleryPersonId) return false
-    return gallery.applyUndoRedoPatch(record.faceIds, hide)
+    return gallery.applyUndoRedoPatch(faceIds, hide)
   }
 
   performUndo(){
-    const { undoStack, undoPointer, undoBusy } = this.state
-    if (undoPointer < 0 || undoBusy) return
-    const record = undoStack[undoPointer]
-
-    if (record.faceIds.length > BULK_CONFIRM_THRESHOLD){
-      const ok = window.confirm(`Undo "${record.label}"? This affects ${record.faceIds.length} faces.`)
-      if (!ok) return
-    }
-
-    this.setState({ undoBusy: true, undoError: '' })
-    this.updatePersonCounts(negateDeltas(record.forwardDeltas))
-
-    this.runUndoRedoCall(record, true)
-      .then(() => {
-        this.setState({ undoPointer: undoPointer - 1, undoBusy: false })
-        if (!this.tryGalleryVisibilityPatch(record, false)) this.bumpRefreshVersion()
-      })
-      .catch(error => {
-        console.log("Error undoing action", record, error)
-        // Roll all the way back: nothing succeeded (or we can't tell what
-        // did), so leave the stack pointer where it was and undo the
-        // optimistic count delta too, rather than leaving local counts
-        // out of sync with a reversal that may not have actually happened.
-        this.updatePersonCounts(record.forwardDeltas)
-        this.setState({
-          undoBusy: false,
-          undoError: `Couldn't undo "${record.label}" — some faces may have already moved. Check before retrying.`,
-        })
-      })
+    return this.stepUndoHistory(true)
   }
 
   performRedo(){
-    const { undoStack, undoPointer, undoBusy } = this.state
-    if (undoPointer >= undoStack.length - 1 || undoBusy) return
-    const record = undoStack[undoPointer + 1]
+    return this.stepUndoHistory(false)
+  }
+
+  // Undo (reverse=true) the entry at the pointer, or redo the one after it.
+  // Counts move straight away and are put back if the request fails - the
+  // server does a whole undo in one transaction, so a failure means nothing
+  // changed. Faces the server left alone because they'd changed since
+  // (reply.skipped) don't reappear/disappear; the user is told, and since
+  // the count changes assumed every face moved, the counts are re-read
+  // from the server.
+  stepUndoHistory(reverse){
+    if (this.state.undoBusy || faceRequestsInFlight() > 0){
+      // Pressed while a face action (or another undo) is still on its way -
+      // typically Ctrl+Z right after a mistaken keypress, before the
+      // server's reply has put that action on the stack. Wait for it, then
+      // step the history as it is then, so the press undoes the action it
+      // was meant for. If nothing was recorded meanwhile (the action failed
+      // or changed nothing), the press is dropped rather than undoing the
+      // action before it. One waiting press at a time.
+      if (this._deferredUndoStep) return this._deferredUndoStep
+      const version = this._historyVersion
+      this._deferredUndoStep = whenFaceRequestsSettle()
+        .then(() => new Promise(resolve => this.setState({}, resolve)))
+        .then(() => {
+          this._deferredUndoStep = null
+          if (this._historyVersion !== version) return this.stepUndoHistory(reverse)
+        })
+      return this._deferredUndoStep
+    }
+    const { undoStack, undoPointer } = this.state
+    const index = reverse ? undoPointer : undoPointer + 1
+    if (index < 0 || index >= undoStack.length) return
+    const record = undoStack[index]
+    const verb = reverse ? 'undo' : 'redo'
 
     if (record.faceIds.length > BULK_CONFIRM_THRESHOLD){
-      const ok = window.confirm(`Redo "${record.label}"? This affects ${record.faceIds.length} faces.`)
+      const ok = window.confirm(`${reverse ? 'Undo' : 'Redo'} "${record.label}"? This affects ${record.faceIds.length} faces.`)
       if (!ok) return
     }
 
-    this.setState({ undoBusy: true, undoError: '' })
-    this.updatePersonCounts(record.forwardDeltas)
+    const deltas = reverse ? negateDeltas(record.forwardDeltas) : record.forwardDeltas
+    this.setState({ undoBusy: true, undoError: '', undoNotice: '' })
+    this.updatePersonCounts(deltas)
 
-    this.runUndoRedoCall(record, false)
-      .then(() => {
-        this.setState({ undoPointer: undoPointer + 1, undoBusy: false })
-        if (!this.tryGalleryVisibilityPatch(record, true)) this.bumpRefreshVersion()
+    return this.runUndoRedoCall(record, reverse)
+      .then(reply => {
+        const skipped = new Set(((reply && reply.skipped) || []).map(s => s.id))
+        const moved = record.faceIds.filter(id => !skipped.has(id))
+        this._historyVersion = (this._historyVersion || 0) + 1
+        this.setState({ undoPointer: reverse ? undoPointer - 1 : undoPointer + 1, undoBusy: false })
+        if (skipped.size){
+          const m = record.faceIds.length
+          this.setState({
+            undoNotice: moved.length === 0
+              ? `Nothing to ${verb}: ${m === 1 ? 'the face has' : `all ${m} faces have`} changed since "${record.label}".`
+              : `${skipped.size} of ${m} faces had changed since "${record.label}", so ${skipped.size === 1 ? 'it was' : 'they were'} left as ${skipped.size === 1 ? 'it is' : 'they are'}.`,
+          })
+          clearTimeout(this._undoRecountTimer)
+          this._undoRecountTimer = setTimeout(() => this.fetchPeopleList(), UNDO_RECOUNT_DELAY_MS)
+        }
+        if (moved.length && !this.tryGalleryVisibilityPatch(record, moved, !reverse)) this.bumpRefreshVersion()
       })
       .catch(error => {
-        console.log("Error redoing action", record, error)
-        this.updatePersonCounts(negateDeltas(record.forwardDeltas))
+        console.log(`Error ${verb === 'undo' ? 'undoing' : 'redoing'} action`, record, error)
+        this.updatePersonCounts(negateDeltas(deltas))
+        // The server explains a refused undo (too old, not valid).
+        const reason = error?.response?.data?.error
         this.setState({
           undoBusy: false,
-          undoError: `Couldn't redo "${record.label}" — some faces may have already moved. Check before retrying.`,
+          undoError: reason
+            ? `Couldn't ${verb} "${record.label}": ${reason}`
+            : `Couldn't ${verb} "${record.label}" - nothing was changed. Please try again.`,
         })
       })
   }

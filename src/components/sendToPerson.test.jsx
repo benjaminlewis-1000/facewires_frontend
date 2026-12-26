@@ -47,7 +47,7 @@ function renderSelect(props = {}) {
 describe('send to an existing person', () => {
   it('moves the whole selection in one request', async () => {
     const api = mockApi();
-    api.onPatch(BULK).reply(200, {});
+    api.onPatch(BULK).reply(200, { applied: [], skipped: [], undo_token: 'tok' });
     const { select, updatePersonCounts, onRecordUndo } = renderSelect();
 
     act(() => { select().assignPerson('Bob', BOB, true); });
@@ -89,8 +89,8 @@ describe('send to an existing person', () => {
 describe('send to a new person', () => {
   it('creates the person from the typed-in face, then moves the rest in one request', async () => {
     const api = mockApi();
-    api.onPut(NEW_PERSON).reply(200, { success: true, new_id: 77, new_name: 'Zed' });
-    api.onPatch(BULK).reply(200, {});
+    api.onPut(NEW_PERSON).reply(200, { success: true, new_id: 77, new_name: 'Zed', undo_token: 'create' });
+    api.onPatch(BULK).reply(200, { applied: [], skipped: [], undo_token: 'rest' });
     const { select, updatePersonList, onRecordUndo } = renderSelect();
 
     act(() => { select().assignPerson('Zed', -1, false); });

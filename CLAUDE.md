@@ -98,7 +98,8 @@ face operations (`close_unassigned`, `close_ignored`, `close_assigned`, `confirm
 `flag_for_review` — added 2026-09-16, see below) sent via `PATCH /faces/bulk_operation/`.
 **Since 2026-12-25 the server does the work before it replies** (django_picasa_dev
 `api/bulk_faces.py`; it used to queue it and reply at once) and the reply is the outcome:
-`{applied: [{id, before, after}], skipped: [{id, reason}]}`. `faceActions.js`'s
+`{applied: [{id, before, after}], skipped: [{id, reason}], undo_token}` (`undo_token`: see
+"Undo/redo" below). `faceActions.js`'s
 `bulkFaceOperation` sends bulk requests one at a time in the order made (so an action and
 its undo, or C then R, reach the server in order), with a 60s timeout, axios-retry off and a
 `request_id` reused across `withRetry`'s tries (a retry after a lost reply gets the original
@@ -132,26 +133,43 @@ client level, `withRetry` covers "surface an error to the user after a few tries
 **Routing:** `react-router-dom` v5 (`Switch`/`Route`/`Redirect`), not v6 — don't introduce v6 APIs
 (`Routes`, `element` prop, etc.).
 
-**Undo/redo:** `picasaScreen.jsx` owns a plain in-memory undo/redo stack (`state.undoStack`/
-`undoPointer`, capped at 20 entries, never persisted to `store`/localStorage — deliberately,
-since replaying a reversal against faces that moved some other way since the tab was last open
-would be worse than just losing history on reload). Three action *kinds* are recorded, each as
-one entry per bulk action (never one per face): `assign_to_person` ("send to other person",
-recorded in `mutableSelect.jsx`'s `assignPerson`), `close_unassigned` ("send to ignore"), and
-`confirm_proposed` ("confirm") — the latter two both recorded in `gallery.jsx`'s
-`runBulkOperation` — via an `onRecordUndo` prop threaded the same route as
-`updatePersonCounts`/`onApiError`. Undo negates the action's originally-computed count deltas
-and fires the real reverse API call (see `faceActions.js`'s `sendFacesToPerson`/
-`bulkFaceOperation` - every undo/redo is one bulk request, queued behind any in flight - shared by `gallery.jsx`, `mutableSelect.jsx`, and `picasaScreen.jsx`'s
-undo/redo execution itself, which has no live `Gallery` instance to call back into); redo
-reapplies the deltas and replays the original call. `confirm_proposed`'s reverse is
-`close_assigned` — this was excluded until 2026-09-01 because `close_assigned` had a live
-backend bug (see "Fixed bugs" in `django_picasa`'s `CLAUDE.md`) that made undoing a confirm a
-silent no-op; that bug is fixed and deployed, so it's back in the stack. `verify_face` still
-isn't recorded — no "un-verify" endpoint exists at all yet (see backend-blocked follow-ups
-below). Toolbar buttons + Ctrl+Z/Ctrl+Y live in `tabular_menu.jsx`/`picasaScreen.jsx`; undoing/
-redoing more than `BULK_CONFIRM_THRESHOLD` (10) faces asks for confirmation first, since every
-reversal here is a real write against the live backend.
+**Undo/redo (real undo since 2026-12-26, AUDIT.md H1):** `picasaScreen.jsx` owns a plain
+in-memory undo/redo stack (`state.undoStack`/`undoPointer`, capped at 20 entries, never
+persisted to `store`/localStorage - the user only needs fairly immediate undo, and the server
+refuses bundles more than a day old anyway). **Every** face action is recorded, one entry per
+user action (never one per face): all six bulk actions (`gallery.jsx`'s `runBulkOperation`) and
+"send to other person", including to a newly created person (`mutableSelect.jsx`'s
+`assignPerson`), via an `onRecordUndo` prop threaded the same route as
+`updatePersonCounts`/`onApiError`. A record is `{kind, label, faceIds, undoTokens, context,
+forwardDeltas}`; it's only recorded once the server has replied, and only if the reply carries
+an `undo_token` (none means no face changed).
+- **How it works:** `bulk_operation` and `face_to_new_person` return `undo_token`, a
+  server-signed bundle of each changed face's full review state before the action and the
+  columns it changed (django_picasa_dev `api/bulk_faces.py`). Undo/redo send the record's tokens
+  to `PATCH /faces/restore/` (`faceActions.js`'s `restoreFaceState`, `direction: 'undo'|'redo'`),
+  which puts each face back exactly as it was - **only if its whole review state is still what
+  the action left** (undo) or found (redo). Anything changed since, in any review column (the
+  phone app verified it, the classifier re-suggested it, it was deleted, or the person to
+  restore was deleted), is left alone and comes back under `skipped`. The old undo fired some
+  other action as the "reverse" (send to ignore was undone with a hard ignore, confirm with
+  "remove from person") and damaged faces - proven by django_picasa_dev's
+  `api/tests/test_undo_reversals.py`, which now passes.
+- `stepUndoHistory` (behind `performUndo`/`performRedo`): counts move straight away and are put
+  back if the request fails (the server does a whole undo in one transaction, so a failure means
+  nothing changed; a refusal - too old, not valid - shows the server's reason). Skipped faces
+  don't reappear/disappear, a warning notice says how many, and the sidebar counts are re-read
+  from the server after `UNDO_RECOUNT_DELAY_MS` (30s - the server caches the people list for 25s).
+- **Ctrl+Z pressed while a face action is still on its way** (before its reply has put it on
+  the stack - the common "undo that mistaken keypress" case) waits for it
+  (`faceActions.js`'s `faceRequestsInFlight`/`whenFaceRequestsSettle`) and then undoes *that*
+  action, not the one before it; if nothing got recorded meanwhile (it failed or changed
+  nothing) the press is dropped. Two quick presses undo two steps, in order.
+- Undo/redo requests share `faceActions.js`'s one-at-a-time queue with every face action
+  (`createPersonFromFace` too), so an undo always reaches the server after what it undoes.
+- Undoing a send to a **new** person moves the faces back; the new person stays, empty (and so
+  hidden from the sidebar), until there's a way to delete people (audit plan step 4).
+- Toolbar buttons + Ctrl+Z/Ctrl+Y live in `tabular_menu.jsx`/`picasaScreen.jsx`; undoing/redoing
+  more than `BULK_CONFIRM_THRESHOLD` (10) faces asks for confirmation first.
 
 **Known stale/inconsistent spots** (don't "fix" silently without confirming — some may be work in
 progress): `README.md` is unmodified Create React App boilerplate and doesn't reflect the Vite/Docker
@@ -340,11 +358,11 @@ its behavior, don't assume this file's history describes what's live.
   case explicitly, and adding a `loadError` state string that all three initial fetch chains
   set on failure; `render()` shows a "Something went wrong" screen with Retry/Logout buttons
   instead of the spinner when it's set, instead of spinning indefinitely.
-- Not yet verified: the undo/redo feature (send-to-other-person, send-to-ignore, confirm —
-  see "Undo/redo" under Architecture above) was built and passes a container build, but hasn't
-  been manually clicked through against the real backend yet (undo/redo round-trips, the
-  >10-face confirm prompt, Ctrl+Z/Ctrl+Y, failure rollback, etc. — see the plan's Verification
-  section for the full checklist). Don't assume it works end-to-end until that's done.
+- Undo/redo was rebuilt 2026-12-26 (see "Undo/redo" under Architecture above). Covered by
+  `src/components/undo.test.jsx` and the backend's `api/tests/test_face_undo.py`/
+  `test_undo_reversals.py`, and every action's undo/redo was round-tripped against real
+  production faces in rolled-back transactions before deploying - but not yet clicked through
+  by hand in the browser.
 - Fixed (2026-08-25): `Gallery.fetchMoreData` (gallery.jsx) used to rebuild
   `state.items` via `.concat()` on every infinite-scroll page load
   (copying the whole accumulated list each time), and `computeVisibleRows`
@@ -614,14 +632,10 @@ its behavior, don't assume this file's history describes what's live.
   as an orphan row server-side indefinitely. Needs a delete-person
   endpoint; once it exists, call it from finishMerge (or right after the
   reassignment loop in submitMerge) to actually clean up the source.
-- Feature follow-up, blocked on backend: `verify_face` actions aren't part of
-  the undo/redo stack (see "Undo/redo" above) because there's no "un-verify"
-  endpoint - once a face is verified there's currently no way to reverse it.
-  Once such an endpoint exists: record it in `gallery.jsx`'s `runBulkOperation`
-  the same way `close_unassigned` is (new `onRecordUndo` call with
-  `kind: 'verify_face'`), and add a matching case to `picasaScreen.jsx`'s
-  `runUndoRedoCall` (reverse = the new un-verify call, forward = `verify_face`
-  again).
+- Done 2026-12-26: `verify_face` is undoable like every other action - undo
+  restores the face's earlier `validated`/`verification_cluster_group` from the
+  undo bundle, so no separate "un-verify" endpoint was needed (see "Undo/redo"
+  above).
 - Fixed (2026-10-21): the Tools tab's "Server Stats" page's `CollectionCard`
   (`serverStatsTool.jsx`) now shows per-collection video counts/progress too -
   closes the gap noted here as "blocked on backend" as of 2026-10-20. Backend
@@ -634,9 +648,10 @@ its behavior, don't assume this file's history describes what's live.
   a "0 / 0 (0.00%)" pair of bars on every one of those cards would just be
   noise across a 2-3-per-row grid.
 - Minor known gap: undoing an "assign to other person" that created a
-  *brand-new* person (via `face_to_new_person`) doesn't delete that new person
-  server-side - same underlying gap as the merge orphan-record issue above
-  (no delete-person endpoint yet). The frontend just decrements its count back
+  *brand-new* person (via `face_to_new_person`) puts the faces back exactly
+  (since 2026-12-26) but doesn't delete that new person server-side - same
+  underlying gap as the merge orphan-record issue above (no delete-person
+  endpoint yet; audit plan step 4). The frontend just decrements its count back
   to 0 locally; it'll sit as an empty orphan row until that endpoint exists.
 - **Tools tab: "Upload Photos"** (built 2026-09-11, backend's `api/upload_views.py`
   deployed 2026-09-10) - drag-and-drop or a file-picker button, any number of files

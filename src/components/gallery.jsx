@@ -32,10 +32,19 @@ export function isTypingTarget(target){
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!target.isContentEditable
 }
 
-// Bulk actions recorded on PicasaScreen's undo stack - deliberately empty
-// until undo restores real snapshots (stopgap for AUDIT.md H1; see
-// runBulkOperation). Exported for tests.
-export const UNDOABLE_BULK_ACTIONS = new Set()
+// How the undo/redo buttons describe a bulk action. Exported for tests.
+export function bulkActionLabel(action_type, n, personName){
+  const faces = `${n} face${n === 1 ? '' : 's'}`
+  switch (action_type){
+    case 'confirm_proposed': return `Confirmed ${faces}`
+    case 'close_unassigned': return `Sent ${faces} to ignore`
+    case 'close_ignored': return `Hard-ignored ${faces}`
+    case 'close_assigned': return personName ? `Removed ${faces} from ${personName}` : `Removed ${faces}`
+    case 'verify_face': return `Verified ${faces}`
+    case 'flag_for_review': return `Flagged ${faces} for review`
+    default: return `${action_type.replace(/_/g, ' ')} (${faces})`
+  }
+}
 
 // "December 20, 2012", no time component - pulled straight from the
 // ISO date string's own YYYY-MM-DD prefix rather than through a JS Date
@@ -900,12 +909,13 @@ class Gallery extends React.Component{
     const cp = this.props.current_person_id
     const ip = this.props.ignore_person_id
     if (event.key === 'Delete' && cp === ip){
-        // Hard ignore (.realignore) has no review screen and no undo, so
-        // it always asks first (AUDIT.md Q1).
+        // Hard ignore (.realignore) has no review screen, so it always
+        // asks first (AUDIT.md Q1). Undo brings faces back since
+        // 2026-12-26, but only from this tab's history.
         const n = new Set(this.state.imgsSelected).size
         if (n === 0) return
         const ok = window.confirm(
-          `Hard-ignore ${n} face${n === 1 ? '' : 's'}? They move to .realignore, which has no review screen in the app, and this can't be undone.`)
+          `Hard-ignore ${n} face${n === 1 ? '' : 's'}? They move to .realignore, which has no review screen in the app. Undo (Ctrl+Z) can bring them back until you reload.`)
         if (ok) this.api_action('close_ignored')
     }
     if (event.key === 'R' && event.shiftKey){
@@ -1482,22 +1492,20 @@ class Gallery extends React.Component{
             : `${facesText(skippedIds.length)} of ${n} had already changed since this page loaded and ${skippedIds.length === 1 ? 'was' : 'were'} left alone.`)
         }
 
-        // Undo is disabled for every bulk action until the snapshot-based
-        // redesign lands (AUDIT.md H1). The old reverse calls weren't
-        // inverses: undoing 'close_unassigned' sent faces to .realignore,
-        // and undoing 'confirm_proposed' wiped their suggestions and
-        // permanently rejected the person - proven by django_picasa_dev's
-        // test_undo_reversals.py. Recorded only once the server has done
-        // the action, so a failed one never leaves an undo entry.
-        if (appliedIds.length && this.props.onRecordUndo && UNDOABLE_BULK_ACTIONS.has(action_type)){
-          const k = appliedIds.length
-          const label = action_type === 'close_unassigned'
-            ? `Sent ${facesText(k)} to ignore`
-            : `Confirmed ${facesText(k)}`
+        // Every action is undoable (AUDIT.md H1, 2026-12-26): the reply's
+        // undo_token is what undo/redo send back to /faces/restore/, which
+        // puts each face back exactly as it was - only if nothing about it
+        // has changed since. No token means no face changed (all already
+        // in that state), so there's nothing to undo. Recorded only once
+        // the server has done the action, so a failed one never leaves an
+        // undo entry.
+        if (reply && reply.undo_token && this.props.onRecordUndo){
+          const person = (this.props.people || []).find(p => p.id === current_person_id)
           this.props.onRecordUndo({
             kind: action_type,
-            label,
+            label: bulkActionLabel(action_type, appliedIds.length, person && person.person_name),
             faceIds: appliedIds,
+            undoTokens: [reply.undo_token],
             context: { currentPersonId: current_person_id },
             forwardDeltas: appliedDeltas,
           })

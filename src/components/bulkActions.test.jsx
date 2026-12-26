@@ -2,12 +2,11 @@
 // (django_picasa_dev api/bulk_faces.py, 2026-12-25): requests go out one at
 // a time in order, a retry reuses the request id, a failure puts tiles and
 // counts back, and faces the server skipped have their count changes taken
-// back. AUDIT.md B2, M12/L1.
+// back. AUDIT.md B2, M12/L1. Undo/redo is in undo.test.jsx.
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, act, waitFor } from '@testing-library/react';
 import Gallery from './gallery';
-import PicasaScreen from './picasaScreen';
 import MutableSelect from './mutableSelect';
 import { bulkFaceOperation, BULK_TIMEOUT_MS } from './faceActions';
 import { negateDeltas } from './countDeltas';
@@ -168,22 +167,6 @@ describe('Gallery bulk action outcome', () => {
     const { gallery, onApiError } = renderGallery();
     await act(async () => { await gallery().runBulkOperation('verify_face', [101]); });
     expect(onApiError.mock.calls[0][0]).toMatch(/That face had already changed/);
-  });
-});
-
-describe('undo of "send to other person"', () => {
-  it('is one bulk request back to the original person', async () => {
-    const api = mockApi();
-    api.onPatch(BULK).reply(200, { applied: [], skipped: [] });
-    const record = { kind: 'assign_to_person', faceIds: [101, 102], context: { priorPersonId: UNASSIGNED, targetPersonId: BOB } };
-
-    await PicasaScreen.prototype.runUndoRedoCall.call({}, record, true);
-    await PicasaScreen.prototype.runUndoRedoCall.call({}, record, false);
-
-    expect(sent(api)).toEqual([
-      expect.objectContaining({ face_id_list: [101, 102], operation: 'confirm_proposed', current_person_id: UNASSIGNED }),
-      expect.objectContaining({ face_id_list: [101, 102], operation: 'confirm_proposed', current_person_id: BOB }),
-    ]);
   });
 });
 
