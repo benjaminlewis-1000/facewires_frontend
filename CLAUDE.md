@@ -95,7 +95,17 @@ paginating through DRF-style `{results, next, count}` responses via `compile_api
 `Gallery` (`gallery.jsx`) is the core interaction surface: a virtualized (`react-window`) grid of `LazyImage` tiles
 (`lazyImg.jsx`), single/shift/ctrl-click multi-select, double-click to open a full-size modal, and bulk
 face operations (`close_unassigned`, `close_ignored`, `close_assigned`, `confirm_proposed`, `verify_face`,
-`flag_for_review` — added 2026-09-16, see below) sent via `PATCH /faces/bulk_operation/`. Keyboard
+`flag_for_review` — added 2026-09-16, see below) sent via `PATCH /faces/bulk_operation/`.
+**Since 2026-12-25 the server does the work before it replies** (django_picasa_dev
+`api/bulk_faces.py`; it used to queue it and reply at once) and the reply is the outcome:
+`{applied: [{id, before, after}], skipped: [{id, reason}]}`. `faceActions.js`'s
+`bulkFaceOperation` sends bulk requests one at a time in the order made (so an action and
+its undo, or C then R, reach the server in order), with a 60s timeout, axios-retry off and a
+`request_id` reused across `withRetry`'s tries (a retry after a lost reply gets the original
+reply back). `gallery.jsx`'s `runBulkOperation`: tiles hide and counts move immediately; on
+failure both are put back and a notice says so; faces the server skipped (changed since the
+gallery loaded them) stay hidden but their count changes are taken back, with a notice.
+Undo is recorded only after the server replies. Keyboard
 shortcuts: `Delete` closes ignored faces (when on the `.ignore`/unassigned person tab), `Shift+R` closes
 assigned faces.
 
@@ -115,7 +125,8 @@ startup and threaded through as `unassigned_person_id` / `ignore_person_id` prop
 `withCredentials`, CSRF header wiring, `axios-retry` with 3 retries) used everywhere as `axiosInstance`.
 `apiRetry.jsx` (`withRetry`) is a separate, app-level retry wrapper used around mutating calls (e.g. the
 bulk face operation in `gallery.jsx`) — it retries only on network errors or 5xx, not on 4xx, with
-increasing backoff. Don't conflate the two: `axios-retry` covers transient transport retries at the HTTP
+increasing backoff (bulk face calls turn axios-retry off per request, so `withRetry` is the
+only layer there - see the bulk_operation note below). Don't conflate the two: `axios-retry` covers transient transport retries at the HTTP
 client level, `withRetry` covers "surface an error to the user after a few tries" at the call-site level.
 
 **Routing:** `react-router-dom` v5 (`Switch`/`Route`/`Redirect`), not v6 — don't introduce v6 APIs
@@ -130,8 +141,8 @@ recorded in `mutableSelect.jsx`'s `assignPerson`), `close_unassigned` ("send to 
 `confirm_proposed` ("confirm") — the latter two both recorded in `gallery.jsx`'s
 `runBulkOperation` — via an `onRecordUndo` prop threaded the same route as
 `updatePersonCounts`/`onApiError`. Undo negates the action's originally-computed count deltas
-and fires the real reverse API call (see `faceActions.js`'s `assignFaceToPerson`/
-`bulkFaceOperation`, shared by `gallery.jsx`, `mutableSelect.jsx`, and `picasaScreen.jsx`'s
+and fires the real reverse API call (see `faceActions.js`'s `sendFacesToPerson`/
+`bulkFaceOperation` - every undo/redo is one bulk request, queued behind any in flight - shared by `gallery.jsx`, `mutableSelect.jsx`, and `picasaScreen.jsx`'s
 undo/redo execution itself, which has no live `Gallery` instance to call back into); redo
 reapplies the deltas and replays the original call. `confirm_proposed`'s reverse is
 `close_assigned` — this was excluded until 2026-09-01 because `close_assigned` had a live

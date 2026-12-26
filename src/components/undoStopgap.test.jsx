@@ -64,7 +64,7 @@ describe('Gallery bulk actions (undo stopgap)', () => {
 
       await waitFor(() => expect(api.history.patch).toHaveLength(1));
       expect(JSON.parse(api.history.patch[0].data)).toEqual({
-        face_id_list: [101], operation: action, current_person_id: ALICE,
+        face_id_list: [101], operation: action, current_person_id: ALICE, request_id: expect.any(String),
       });
       expect(updatePersonCounts).toHaveBeenCalledTimes(1);
       expect(onRecordUndo).not.toHaveBeenCalled();

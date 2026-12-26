@@ -55,7 +55,7 @@ describe('send to an existing person', () => {
     await waitFor(() => expect(onRecordUndo).toHaveBeenCalledTimes(1));
     expect(api.history.patch).toHaveLength(1);
     expect(JSON.parse(api.history.patch[0].data)).toEqual({
-      face_id_list: [102, 103, 101], operation: 'confirm_proposed', current_person_id: BOB,
+      face_id_list: [102, 103, 101], operation: 'confirm_proposed', current_person_id: BOB, request_id: expect.any(String),
     });
     expect(updatePersonCounts).toHaveBeenCalledTimes(1);
     expect(updatePersonCounts.mock.calls[0][0]).toEqual(expect.arrayContaining([
@@ -99,7 +99,7 @@ describe('send to a new person', () => {
     expect(JSON.parse(api.history.put[0].data)).toEqual({ person_name: 'Zed' });
     expect(updatePersonList).toHaveBeenCalledWith('Zed', 77, 3);
     expect(JSON.parse(api.history.patch[0].data)).toEqual({
-      face_id_list: [102, 103], operation: 'confirm_proposed', current_person_id: 77,
+      face_id_list: [102, 103], operation: 'confirm_proposed', current_person_id: 77, request_id: expect.any(String),
     });
   });
 

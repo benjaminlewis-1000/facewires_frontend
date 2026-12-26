@@ -20,7 +20,7 @@ import { startVisibleRefresh } from './backgroundRefresh'
 import axiosInstance from './axios_setup'
 import { isAuthFailure, takeLastBounceDiagnostic } from './authRedirect';
 import { withRetry } from './apiRetry';
-import { assignFaceToPerson, bulkFaceOperation } from './faceActions';
+import { bulkFaceOperation, sendFacesToPerson } from './faceActions';
 import { DELTA_FIELDS, negateDeltas } from './countDeltas';
 import {
   sha256Hex, sha256OfFile, isVideoFile, isActiveUpload, hasAcceptedExtension, uploadSingleShot,
@@ -1685,9 +1685,11 @@ class PicasaScreen extends React.Component{
   runUndoRedoCall(record, reverse){
     switch (record.kind){
       case 'assign_to_person': {
+        // One bulk request (the same associate_person as the per-face
+        // assign_face_to_person), so it queues behind any bulk action still
+        // in flight instead of racing it.
         const targetId = reverse ? record.context.priorPersonId : record.context.targetPersonId
-        return mapWithConcurrency(record.faceIds, PAGINATION_CONCURRENCY, faceId =>
-          assignFaceToPerson(faceId, targetId))
+        return sendFacesToPerson(record.faceIds, targetId)
       }
       case 'close_unassigned':
         return bulkFaceOperation(reverse ? 'close_ignored' : 'close_unassigned', record.faceIds, record.context.currentPersonId)

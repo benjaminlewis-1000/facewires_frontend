@@ -8,6 +8,7 @@ import ErrorBoundary from './errorBoundary'
 import { List } from 'react-window';
 import Modal from "react-modal";
 import { bulkFaceOperation } from './faceActions';
+import { negateDeltas } from './countDeltas';
 import { Message } from 'semantic-ui-react'; // already a dependency, used elsewhere (login.jsx)
 import axiosInstance from './axios_setup';
 import { withRetry } from './apiRetry';
@@ -1444,48 +1445,69 @@ class Gallery extends React.Component{
   // click-selection) and handleRowAction below (row-level bulk actions,
   // which arrive with an explicit face_id list rather than one built
   // from click-selection state).
+  //
+  // The server does the work before it replies (2026-12-25), so the reply
+  // is the outcome: if the request fails, nothing was changed - the tiles
+  // come back and the counts are put back (AUDIT.md M12/L1, they used to
+  // stay as if it had worked). Faces the server skipped had already
+  // changed since this gallery loaded them (moved elsewhere, deleted):
+  // their tiles stay hidden, since they no longer belong here, but their
+  // count changes are taken back and the user is told.
   runBulkOperation(action_type, faceIds){
     if (!faceIds || faceIds.length === 0) return
 
     const current_person_id = this.props.current_person_id
     const deltas = this.buildCountDeltas(action_type, faceIds)
+    const updateCounts = (d) => { if (this.props.updatePersonCounts) this.props.updatePersonCounts(d) }
+    const n = faceIds.length
+    const facesText = (count) => `${count} face${count === 1 ? '' : 's'}`
 
-    if (this.props.updatePersonCounts){
-      this.props.updatePersonCounts(deltas)
-    }
-
-    // Undo is disabled for every bulk action until the snapshot-based
-    // redesign lands (AUDIT.md H1). The old reverse calls weren't inverses:
-    // undoing 'close_unassigned' sent faces to .realignore, and undoing
-    // 'confirm_proposed' wiped their suggestions and permanently rejected
-    // the person - proven by django_picasa_dev's test_undo_reversals.py.
-    if (this.props.onRecordUndo && UNDOABLE_BULK_ACTIONS.has(action_type)){
-      const n = faceIds.length
-      const label = action_type === 'close_unassigned'
-        ? `Sent ${n} face${n === 1 ? '' : 's'} to ignore`
-        : `Confirmed ${n} face${n === 1 ? '' : 's'}`
-      this.props.onRecordUndo({
-        kind: action_type,
-        label,
-        faceIds: [...faceIds],
-        context: { currentPersonId: current_person_id },
-        forwardDeltas: deltas,
-      })
-    }
+    updateCounts(deltas)
 
     this.setState(prevState => ({
       hidden: [...new Set(prevState.hidden.concat(faceIds))]
     }), () => this.recomputeHoverFromCursor())
 
-    bulkFaceOperation(action_type, faceIds, current_person_id)
-      .then(response => {
-        console.log(response)
+    return bulkFaceOperation(action_type, faceIds, current_person_id)
+      .then(reply => {
+        const skippedIds = (reply && Array.isArray(reply.skipped) ? reply.skipped : []).map(s => s.id)
+        const skippedSet = new Set(skippedIds)
+        const appliedIds = faceIds.filter(id => !skippedSet.has(id))
+        let appliedDeltas = deltas
+        if (skippedIds.length){
+          updateCounts(negateDeltas(this.buildCountDeltas(action_type, skippedIds)))
+          appliedDeltas = this.buildCountDeltas(action_type, appliedIds)
+          this.handleApiError(skippedIds.length === n
+            ? `${n === 1 ? 'That face had' : `All ${n} faces had`} already changed since this page loaded, so nothing was done. Reload to see where ${n === 1 ? 'it is' : 'they are'} now.`
+            : `${facesText(skippedIds.length)} of ${n} had already changed since this page loaded and ${skippedIds.length === 1 ? 'was' : 'were'} left alone.`)
+        }
+
+        // Undo is disabled for every bulk action until the snapshot-based
+        // redesign lands (AUDIT.md H1). The old reverse calls weren't
+        // inverses: undoing 'close_unassigned' sent faces to .realignore,
+        // and undoing 'confirm_proposed' wiped their suggestions and
+        // permanently rejected the person - proven by django_picasa_dev's
+        // test_undo_reversals.py. Recorded only once the server has done
+        // the action, so a failed one never leaves an undo entry.
+        if (appliedIds.length && this.props.onRecordUndo && UNDOABLE_BULK_ACTIONS.has(action_type)){
+          const k = appliedIds.length
+          const label = action_type === 'close_unassigned'
+            ? `Sent ${facesText(k)} to ignore`
+            : `Confirmed ${facesText(k)}`
+          this.props.onRecordUndo({
+            kind: action_type,
+            label,
+            faceIds: appliedIds,
+            context: { currentPersonId: current_person_id },
+            forwardDeltas: appliedDeltas,
+          })
+        }
       })
       .catch(error => {
-        console.log("Error in bulk operation " + action_type + " " + error)
-        this.setState({
-          errorMessage: `"${action_type.replace('_', ' ')}" didn't go through after a few tries — please try again.`
-        })
+        console.warn('Bulk operation failed:', action_type, error?.message || error)
+        updateCounts(negateDeltas(deltas))
+        this.restoreFaces(faceIds)
+        this.handleApiError(`"${action_type.replace(/_/g, ' ')}" didn't go through for ${facesText(n)} - ${n === 1 ? "it's" : "they're"} back in the grid. Please try again.`)
       })
   }
 

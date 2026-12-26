@@ -341,7 +341,13 @@ assignPerson(inputName, api_key, personExists){
       })
       .catch(error => {
         console.warn('Create new person failed:', error?.message || error)
-        putBack(faceIds, [], `Couldn't create new person "${inputName}". ${n === 1 ? 'The face is' : 'The faces are'} back in the grid - please try again.`)
+        // The server explains a refused name (blank, too long, or already
+        // taken - e.g. by a person hidden from the list).
+        const reason = error?.response?.status === 400 && error.response.data?.error
+        const back = `${n === 1 ? 'The face is' : 'The faces are'} back in the grid`
+        putBack(faceIds, [], reason
+          ? `Couldn't create new person "${inputName}": ${reason} ${back}.`
+          : `Couldn't create new person "${inputName}". ${back} - please try again.`)
       })
   }
   this.props.setInvisible()
