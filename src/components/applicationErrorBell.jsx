@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
+import RemovalReview from './removalReview';
 import '../css/applicationErrorBell.css';
 
 // Menu-bar bell icon + dropdown for the backend's application-error log
@@ -15,9 +16,13 @@ function formatTimestamp(iso) {
   }
 }
 
-function ApplicationErrorBell({ errors, onDismiss }) {
+function ApplicationErrorBell({ errors, onDismiss, onRemovalDone }) {
   const [open, setOpen] = useState(false)
   const [dropdownPos, setDropdownPos] = useState(null)
+  // The held-deletion alert whose "Review deletion" dialog is open
+  // (removalReview.jsx, AUDIT.md F1). Kept here rather than looked up in
+  // `errors`, so the dialog stays open after the deletion clears the alert.
+  const [reviewing, setReviewing] = useState(null)
   // Per-row "clear heartbeat too" checkbox, keyed by error id - only ever
   // rendered for rows with a non-null related_heartbeat_task_name (see
   // render below). Deliberately opt-in/unchecked by default: this is meant
@@ -110,12 +115,26 @@ function ApplicationErrorBell({ errors, onDismiss }) {
                     {' '}I've confirmed this isn't actually stuck — clear it
                   </label>
                 )}
+                {/* Only on alerts about deletions the server is holding back
+                    (held_root set). The × above stays a plain "hide". */}
+                {err.held_root && (
+                  <button
+                    className='applicationErrorReview'
+                    onClick={() => { setReviewing(err); setOpen(false) }}
+                  >
+                    Review deletion…
+                  </button>
+                )}
                 <div className='applicationErrorTimestamp'>{formatTimestamp(err.created_at)}</div>
               </div>
             ))
           )}
         </div>,
         document.body
+      )}
+
+      {reviewing && (
+        <RemovalReview alert={reviewing} onClose={() => setReviewing(null)} onDone={onRemovalDone} />
       )}
     </div>
   )

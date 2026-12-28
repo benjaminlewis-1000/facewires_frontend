@@ -114,6 +114,23 @@
   cursor: pointer;
 }
 
+.applicationErrorReview{
+  display: inline-block;
+  margin-top: 6px;
+  background: none;
+  border: 1px solid #b00020;
+  color: #b00020;
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.applicationErrorReview:hover{
+  background-color: #b00020;
+  color: white;
+}
+
 .applicationErrorTimestamp{
   font-size: 10px;
   color: #999;

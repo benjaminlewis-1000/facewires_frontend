@@ -1,0 +1,251 @@
+/* "Review deletion" dialog (removalReview.jsx), portaled to document.body
+   above everything, including the bell's own dropdown (z-index 300). */
+.removalReviewOverlay{
+  position: fixed;
+  inset: 0;
+  z-index: 400;
+  background-color: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.removalReviewDialog{
+  width: 640px;
+  max-width: 100%;
+  max-height: 88vh;
+  overflow-y: auto;
+  background-color: white;
+  border-top: 3px solid #b00020;
+  border-radius: 8px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+  padding: 16px 20px 20px;
+  box-sizing: border-box;
+  font-size: 13px;
+  color: #333;
+  outline: none;
+}
+
+.removalReviewHeader{
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.removalReviewHeader h2{
+  margin: 0;
+  font-size: 17px;
+}
+
+.removalReviewClose{
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 22px;
+  line-height: 1;
+  color: #888;
+  padding: 0 2px;
+}
+
+.removalReviewClose:hover{
+  color: #b00020;
+}
+
+.removalReviewLead{
+  color: #555;
+  margin: 8px 0 12px;
+}
+
+.removalReviewWholeRoot{
+  background-color: #fdecea;
+  border: 1px solid #f5c2c0;
+  color: #7a0016;
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.removalReviewFolder{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+}
+
+.removalReviewFolder > span:first-child{
+  font-weight: bold;
+  color: #666;
+}
+
+.removalReviewFolder code,
+.removalReviewConfirm code{
+  background-color: #f4f4f4;
+  padding: 1px 5px;
+  border-radius: 3px;
+  word-break: break-all;
+}
+
+.removalReviewCounts{
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.removalReviewCounts > div{
+  background-color: #f7f9fa;
+  border: 1px solid #e4e8ea;
+  border-radius: 6px;
+  padding: 8px;
+  text-align: center;
+  color: #666;
+  font-size: 11px;
+}
+
+.removalReviewCounts b{
+  display: block;
+  font-size: 18px;
+  color: #222;
+}
+
+.removalReviewSection{
+  margin-bottom: 12px;
+}
+
+.removalReviewSection h3{
+  font-size: 12px;
+  margin: 0 0 4px;
+  color: #197d9c;
+}
+
+.removalReviewSection summary{
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: bold;
+  color: #197d9c;
+}
+
+.removalReviewSection ul{
+  margin: 0;
+  padding-left: 18px;
+}
+
+.removalReviewHint{
+  margin: 0 0 4px;
+  color: #777;
+  font-size: 12px;
+}
+
+.removalReviewSamples li{
+  font-family: monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.removalReviewLink{
+  background: none;
+  border: none;
+  padding: 0;
+  color: #197d9c;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
+.removalReviewLink:disabled{
+  color: #999;
+  cursor: default;
+}
+
+.removalReviewChecking{
+  color: #888;
+  font-style: italic;
+}
+
+.removalReviewNotice,
+.removalReviewJob{
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 10px 0;
+}
+
+.removalReviewNotice.error,
+.removalReviewJob.failed{
+  background-color: #fdecea;
+  color: #7a0016;
+}
+
+.removalReviewNotice.warning,
+.removalReviewJob.changed{
+  background-color: #fff4e5;
+  color: #6b4200;
+}
+
+.removalReviewJob.queued,
+.removalReviewJob.waiting,
+.removalReviewJob.running{
+  background-color: #e8f4f8;
+  color: #0f4d61;
+}
+
+.removalReviewJob.done{
+  background-color: #e8f5e9;
+  color: #1b5e20;
+}
+
+.removalReviewCannot{
+  color: #666;
+  font-style: italic;
+}
+
+.removalReviewConfirm{
+  border-top: 1px solid #eee;
+  padding-top: 12px;
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.removalReviewConfirm.locked p{
+  margin: 0;
+}
+
+.removalReviewConfirm label{
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.removalReviewConfirm input{
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+}
+
+.removalReviewDelete{
+  align-self: flex-start;
+  background-color: #b00020;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  padding: 8px 14px;
+  font: inherit;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.removalReviewDelete:disabled{
+  background-color: #d9a3ab;
+  cursor: not-allowed;
+}
+
+@media (max-width: 520px){
+  .removalReviewCounts{
+    grid-template-columns: repeat(2, 1fr);
+  }
+}

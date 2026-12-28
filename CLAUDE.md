@@ -39,8 +39,9 @@ Dev runs in Docker via `docker-compose.yml` (`picasa_frontend_dev` service, host
 ## Architecture
 
 **Auth flow (SSO via Authelia, not a local login form):**
-`App.jsx` defines routes: `/faces` → `MainApp`, everything else redirects to Authelia SSO login
-(`AUTHELIA_LOGIN_URL` from `src/config.js`), which bounces back to `/faces` on success. `MainApp`
+`App.jsx` defines routes: `/` → `MainApp` (the old `/faces` slug was dropped in b345136; `/login`
+redirects to `/`), everything else redirects to Authelia SSO login (`AUTHELIA_LOGIN_URL` from
+`src/config.js`), which bounces back to `/` on success. `MainApp`
 (`src/components/mainApp.jsx`) calls `isLoggedIn()` (`src/components/isLoggedIn.jsx`) on mount, which pings
 `/parameters/` and checks whether the response is JSON (logged in) vs HTML (redirected to a login page —
 logged out). There is no username/password form in this app; `login.jsx` and `customContext.jsx` were
@@ -1088,6 +1089,27 @@ its behavior, don't assume this file's history describes what's live.
     an ordinary dismiss (checkbox left unchecked, or a row with no
     `related_heartbeat_task_name` at all) sends no body, unchanged from
     before.
+  - **"Review deletion…" on held-deletion alerts, 2026-12-28 (AUDIT.md F1)**:
+    when many photos/videos vanish from disk at once, the backend holds off on
+    deleting their rows and raises an alert whose list row carries `held_root`
+    (django_picasa_dev `filepopulator/removal_confirm.py`; see its CLAUDE.md).
+    Those rows get a "Review deletion…" button opening `removalReview.jsx`
+    (portaled dialog; calls in `removalActions.js`): what would go (photos,
+    videos, faces, tagged faces and whose), the subfolders (click one to
+    narrow the deletion to it), example paths. Only DB rows and the app's own
+    thumbnails go - the library is mounted read-only server-side - and it
+    can't be undone. Confirming needs "delete" typed; a **whole root** (root
+    missing/empty or more than half of it gone - usually a disk that didn't
+    mount) needs the root's path and the file count typed, and only unlocks
+    24h after the scan flagged it (`report.confirm` says which; the server
+    enforces all of it too). If the files changed since the report the server
+    sends the new one (409). The deletion runs as a server task; the dialog
+    polls `removal_status` (`REMOVAL_POLL_MS`) and, when one it started or saw
+    running finishes, calls `PicasaScreen.handleRemovalDone` (re-reads the
+    alerts, and the people list after `UNDO_RECOUNT_DELAY_MS`). The plain ×
+    is still just "hide". Key presses inside the dialog are stopped from
+    reaching the document so gallery hotkeys can't fire behind it. Tests:
+    `removalReview.test.jsx`.
 - **Tools tab: "Video Face Extraction", 2026-10-22** (`videoFaceExtractionTool.jsx`,
   `css/videoFaceExtraction.css`) - lists videos with `VideoFile.face_extraction_failed
   =True` (`GET /api/video_face_extraction/`, a plain `ViewSet` that hand-builds

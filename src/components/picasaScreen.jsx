@@ -693,6 +693,7 @@ class PicasaScreen extends React.Component{
 
     this.fetchApplicationErrors = this.fetchApplicationErrors.bind(this)
     this.dismissApplicationError = this.dismissApplicationError.bind(this)
+    this.handleRemovalDone = this.handleRemovalDone.bind(this)
 
     this.reportActionError = this.reportActionError.bind(this)
 
@@ -894,6 +895,7 @@ class PicasaScreen extends React.Component{
     clearTimeout(this.deferredFetchesTimeout)
     clearTimeout(this._peopleListInitialRetryTimer)
     clearTimeout(this._undoRecountTimer)
+    clearTimeout(this._removalRecountTimer)
     document.removeEventListener("keydown", this._handleUndoRedoKeyDown)
     this._uninstallDropGuard && this._uninstallDropGuard()
     this._uninstallBeforeUnloadGuard && this._uninstallBeforeUnloadGuard()
@@ -939,6 +941,16 @@ class PicasaScreen extends React.Component{
         console.error('Error dismissing application error', error)
         this.fetchApplicationErrors()
       })
+  }
+
+  // A deletion confirmed from the bell's "Review deletion" dialog finished
+  // (removalReview.jsx, AUDIT.md F1): its alert is probably cleared, and
+  // people may have lost faces. The server caches the people list for 25s,
+  // so the recount waits UNDO_RECOUNT_DELAY_MS, as after a partial undo.
+  handleRemovalDone(){
+    this.fetchApplicationErrors()
+    clearTimeout(this._removalRecountTimer)
+    this._removalRecountTimer = setTimeout(() => this.fetchPeopleList(), UNDO_RECOUNT_DELAY_MS)
   }
 
   reportActionError(message){
@@ -2361,6 +2373,7 @@ class PicasaScreen extends React.Component{
                 uploadingCount={this.state.uploads.filter(isActiveUpload).length}
                 applicationErrors={this.state.applicationErrors}
                 onDismissApplicationError={this.dismissApplicationError}
+                onRemovalDone={this.handleRemovalDone}
               />
               <div>
                 {this.renderSidebar()}

@@ -119,6 +119,7 @@ export default class MenuExampleTabular extends Component {
           <ApplicationErrorBell
             errors={this.props.applicationErrors || []}
             onDismiss={this.props.onDismissApplicationError}
+            onRemovalDone={this.props.onRemovalDone}
           />
           </ErrorBoundary>
         </div>
