@@ -21,10 +21,18 @@ function filteredCount(base, video, image, mediaFilter){
 // Menu across every sidebar entry - which person the "Rename" item acts
 // on is passed through as show()'s props and read back in the Item's
 // onClick, rather than mounting a Menu per row.
+//
+// Unassigned and .ignore get no menu: neither can be renamed or merged (the
+// server refuses both, and the app finds them by name), so the menu used to
+// offer two items that did nothing (AUDIT.md Q16).
+// (The Unassigned row is shown as 'Unassigned', see render().)
+const NO_MENU_NAMES = ['_NO_FACE_ASSIGNED_', 'Unassigned', '.ignore'];
+
 function SidebarPersonContextWrapper({ id, name, children }) {
   const { show } = useContextMenu({ id: SIDEBAR_PERSON_MENU_ID });
 
   function handleContextMenu(event) {
+    if (NO_MENU_NAMES.includes(name)) return;
     show({ event, props: { id, name } });
   }
 

@@ -311,7 +311,13 @@ assignPerson(inputName, api_key, personExists){
       .then(reply => recordUndo(api_key, faceIds, forwardDeltas, [reply && reply.undo_token]))
       .catch(error => {
         console.warn('Send to other person failed:', error?.message || error)
-        putBack(faceIds, forwardDeltas, `Couldn't send ${facesText(n)} to "${inputName}". ${n === 1 ? "It's" : "They're"} back in the grid - please try again.`)
+        // The server's reason when it gave one (e.g. that person has since
+        // been merged into someone else, in another tab).
+        const reason = error?.response?.data?.error
+        const back = `${n === 1 ? "It's" : "They're"} back in the grid`
+        putBack(faceIds, forwardDeltas, reason
+          ? `Couldn't send ${facesText(n)} to "${inputName}": ${reason} ${back}.`
+          : `Couldn't send ${facesText(n)} to "${inputName}". ${back} - please try again.`)
       })
   }else{
     // face_to_new_person creates the person from face_id and assigns that
@@ -327,8 +333,9 @@ assignPerson(inputName, api_key, personExists){
         this.props.updatePersonList(inputName, newId, n)
         this.props.updatePersonCounts && this.props.updatePersonCounts(sourceDeltas(faceIds))
         const forwardDeltas = [...sourceDeltas(faceIds), targetDelta(newId, faceIds)]
-        // Undo moves the faces back; the new person stays, empty (and so
-        // hidden from the sidebar) - there's no way to delete a person yet.
+        // Undo moves the faces back, and the server hides the now-empty new
+        // person and deletes them a day later (picasaScreen.jsx's
+        // hideUndonePeople); redo brings them back.
         const firstToken = response.data.undo_token
         if (rest.length === 0) return recordUndo(newId, faceIds, forwardDeltas, [firstToken])
         return sendFacesToPerson(rest, newId)

@@ -8,7 +8,9 @@ import React from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, act, waitFor, fireEvent, screen } from '@testing-library/react';
 import PicasaScreen, { MergeModal, mergeSummary, mergeUndoRecord } from './picasaScreen';
-import { bulkFaceOperation, mergePeople, faceRequestsInFlight } from './faceActions';
+import {
+  bulkFaceOperation, mergePeople, undoMergePeople, faceRequestsInFlight, MERGE_TIMEOUT_MS, BULK_TIMEOUT_MS,
+} from './faceActions';
 import { mockApi } from '../test/mockApi';
 
 const UNASSIGNED = 1;
@@ -25,7 +27,7 @@ const PEOPLE = [
   { id: BOB, person_name: 'Bob', num_faces: 30 },
   { id: ROBERT, person_name: 'Robert', num_faces: 100 },
   { id: CAROL, person_name: 'Carol', num_faces: 4 },
-].map(p => ({ ...p, url: `u/${p.id}`, num_possibilities: 0, num_unverified_faces: 10 }));
+].map(p => ({ ...p, url: `u/${p.id}`, num_possibilities: 0, num_unverified_faces: 10, further_images_unlikely: false }));
 
 const mergeReply = (overrides = {}) => ({
   source: { id: BOB, person_name: 'Bob' }, target: { id: ROBERT, person_name: 'Robert' },
@@ -150,6 +152,20 @@ describe('the request', () => {
     const [first, second] = bodies(api.history.post);
     expect(second.request_id).toBe(first.request_id);
   });
+
+  it('merge and undo get longer than a face action (the biggest person took 20s on prod), axios-retry off', async () => {
+    const api = mockApi();
+    api.onPost(MERGE).reply(200, mergeReply());
+    api.onPost(UNDO_MERGE).reply(200, { applied: 0, skipped: [] });
+    await mergePeople(BOB, ROBERT);
+    await undoMergePeople('tok');
+    expect(api.history.post).toHaveLength(2);
+    for (const request of api.history.post) {
+      expect(request.timeout).toBe(MERGE_TIMEOUT_MS);
+      expect(request['axios-retry']).toMatchObject({ retries: 0 });
+    }
+    expect(MERGE_TIMEOUT_MS).toBeGreaterThan(BULK_TIMEOUT_MS);
+  });
 });
 
 // --- in the app ---------------------------------------------------------------
@@ -158,6 +174,7 @@ async function mountApp() {
   const api = mockApi();
   api.onGet(/\/parameters\/$/).reply(200, { random_access_key: 'k' });
   api.onGet(/\/person_list\//).reply(200, { results: PEOPLE, next: null, count: PEOPLE.length });
+  api.onGet(/\/folder_list\//).reply(200, { results: [], next: null, count: 0 });
   api.onGet(/\/paginate_obj_ids\//).reply(200, { id_list: [], has_more: false, video_face_ids: [], cluster_groups: {} });
   api.onGet(PREVIEW).reply(200, { faces: 30, verified: 25, suggestions: 7, rejections: 1 });
   const ref = React.createRef();
@@ -202,6 +219,69 @@ describe('merging in the app', () => {
     expect(app().state.api_id).toBe(ROBERT);
   });
 
+  it('looking at Robert: his gallery reloads with the faces that came over (and again on undo)', async () => {
+    const { api, app } = await mountApp();
+    api.onPost(MERGE).reply(200, mergeReply());
+    api.onPost(UNDO_MERGE).reply(200, { applied: 38, skipped: [] });
+    vi.spyOn(app(), 'fetchPeopleList').mockResolvedValue();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    act(() => { app().setApiUrl('person', 'u/12', ROBERT, 3); });
+    const before = app().state.refreshVersion;
+    await mergeBobIntoRobert(app);
+    expect(app().state.refreshVersion).toBe(before + 1);
+    await act(async () => { await app().performUndo(); });
+    expect(app().state.refreshVersion).toBe(before + 2);
+  });
+
+  it('looking at someone else: their gallery is left alone', async () => {
+    const { api, app } = await mountApp();
+    api.onPost(MERGE).reply(200, mergeReply());
+    vi.spyOn(app(), 'fetchPeopleList').mockResolvedValue();
+    act(() => { app().setApiUrl('person', 'u/13', CAROL, 4); });
+    const before = app().state.refreshVersion;
+    await mergeBobIntoRobert(app);
+    expect(app().state.refreshVersion).toBe(before);
+  });
+
+  it('the dialog shows the preview for the person it\'s open for, and says so if counting failed', async () => {
+    const { api, app } = await mountApp();
+    let releaseBob;
+    api.resetHandlers();
+    api.onGet(PREVIEW).reply(() => new Promise(resolve => { releaseBob = resolve; }));
+    api.onGet(/\/people\/13\/merge_preview\/$/).reply(404);
+    api.onGet().reply(200, { results: [], next: null, count: 0 });
+    act(() => { app().openMergeModal(BOB, 'Bob'); });
+    await waitFor(() => expect(releaseBob).toBeDefined());
+    act(() => { app().closeMergeModal(); app().openMergeModal(CAROL, 'Carol'); });
+    await waitFor(() => expect(app().state.mergePreview).toBe('error'));
+    // Bob's count arriving late isn't shown as Carol's.
+    await act(async () => {
+      releaseBob([200, { faces: 30, verified: 25, suggestions: 7, rejections: 1 }]);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+    expect(app().state.mergePreview).toBe('error');
+    expect(app().state.mergeSourceId).toBe(CAROL);
+  });
+
+  it('a second Merge click while the first is on its way sends nothing more', async () => {
+    const { api, app } = await mountApp();
+    let release;
+    api.onPost(MERGE).reply(() => new Promise(resolve => { release = resolve; }));
+    vi.spyOn(app(), 'fetchPeopleList').mockResolvedValue();
+    act(() => { app().openMergeModal(BOB, 'Bob'); });
+    let first;
+    act(() => { first = app().submitMerge(ROBERT); });
+    act(() => { app().submitMerge(ROBERT); });
+    await waitFor(() => expect(release).toBeDefined());
+    await act(async () => {
+      release([200, mergeReply()]);
+      await first;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+    expect(api.history.post).toHaveLength(1);
+    expect(app().state.undoStack).toHaveLength(1);
+  });
+
   it('a people-list page from before the merge doesn\'t bring Bob back', async () => {
     const { api, app, person } = await mountApp();
     api.onPost(MERGE).reply(200, mergeReply());
@@ -225,12 +305,21 @@ describe('merging in the app', () => {
   it('no reply at all: says the merge may or may not have happened', async () => {
     const { api, app } = await mountApp();
     api.onPost(MERGE).networkError();
+    act(() => { app().openMergeModal(BOB, 'Bob'); });
     vi.useFakeTimers({ toFake: ['setTimeout'] });
-    const pending = act(async () => { await app().submitMerge(ROBERT); });
-    await vi.runAllTimersAsync();
-    await pending;
-    vi.useRealTimers();
+    try {
+      await act(async () => {
+        const merging = app().submitMerge(ROBERT);
+        await vi.runAllTimersAsync();  // withRetry's backoff between tries
+        await merging;
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    // It really was the merge that failed, every try, not some other request.
+    expect(api.history.post.filter(r => r.url.endsWith(`/people/${BOB}/merge/`)).length).toBeGreaterThan(1);
     expect(app().state.mergeError).toMatch(/may or may not have gone through/);
+    expect(app().state.showMergeModal).toBe(true);
   });
 
   it('the dialog can\'t be closed mid-merge', async () => {
@@ -268,6 +357,8 @@ describe('undo and redo of a merge', () => {
     expect(bodies(api.history.post).at(-1)).toEqual({ undo_token: 'merge-tok', request_id: expect.any(String) });
     expect(person(BOB)).toMatchObject({ num_faces: 30 });
     expect(person(ROBERT)).toMatchObject({ num_faces: 100, num_unverified_faces: 10 });
+    const people = app().state.people;
+    expect([...people].sort(app().compareNames)).toEqual(people);  // Bob back in name order
     expect(app().state.undoPointer).toBe(-1);
     expect(app().state.undoNotice).toBe('');
     expect(recount).toHaveBeenCalledTimes(2);

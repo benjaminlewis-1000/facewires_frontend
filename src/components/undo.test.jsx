@@ -6,7 +6,7 @@ import React from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, act, waitFor } from '@testing-library/react';
 import Gallery, { bulkActionLabel } from './gallery';
-import MutableSelect from './mutableSelect';
+import MutableSelect, { searchRows } from './mutableSelect';
 import PicasaScreen, { negateDeltas, UNDO_RECOUNT_DELAY_MS } from './picasaScreen';
 import { bulkFaceOperation, restoreFaceState, createPersonFromFace, faceRequestsInFlight } from './faceActions';
 import { mockApi } from '../test/mockApi';
@@ -292,6 +292,78 @@ describe('undo and redo', () => {
     act(() => { app().pushUndoable(confirmRecord()); });
     await act(async () => { await app().performUndo(); });
     expect(app().state.undoError).toBe('Couldn\'t undo "Confirmed 2 faces" - nothing was changed. Please try again.');
+  });
+});
+
+// The server hides a person an undone action had created (reply.hidden_people)
+// and frees their name; the app's list has to let go of them too.
+describe('undoing a send to a new person', () => {
+  const ABBY = 50;
+  // What mutableSelect.jsx records for sending 2 of Alice's faces to new person Abby.
+  const newPersonRecord = () => ({
+    kind: 'assign_to_person', label: 'Sent 2 faces to Abby', faceIds: [101, 102], undoTokens: ['create-tok', 'rest-tok'],
+    context: { priorPersonId: ALICE, targetPersonId: ABBY },
+    forwardDeltas: [{ id: ALICE, num_faces: -2 }, { id: ABBY, num_faces: 2, num_unverified_faces: 2 }],
+  });
+  const abby = (app) => app().state.people.find(p => p.id === ABBY);
+  const offered = (app, typed) => searchRows(app().state.people.map(p => ({ text: p.person_name })), typed);
+
+  async function sentToAbby() {
+    const ctx = await mountApp();
+    act(() => { ctx.app().updatePersonList('Abby', ABBY, 2); });
+    act(() => { ctx.app().updatePersonCounts([{ id: ALICE, num_faces: -2 }]); ctx.app().pushUndoable(newPersonRecord()); });
+    expect(abby(ctx.app)).toMatchObject({ num_faces: 2 });
+    return ctx;
+  }
+
+  it('Abby leaves the list, so typing her name offers "Create new person" again', async () => {
+    const { api, app, aliceFaces } = await sentToAbby();
+    api.onPatch(RESTORE).reply(200, { applied: [], skipped: [], hidden_people: [ABBY] });
+
+    await act(async () => { await app().performUndo(); });
+
+    expect(abby(app)).toBeUndefined();
+    expect(aliceFaces()).toBe(3);
+    expect(offered(app, 'Abby')).toEqual([{ create: true, text: 'Abby', key: '__create__' }]);
+    // A people-list page from before the undo doesn't bring her back.
+    act(() => { app().mergePeoplePage([{ ...APP_PEOPLE[2], id: ABBY, person_name: 'Abby', num_faces: 2 }]); });
+    expect(abby(app)).toBeUndefined();
+  });
+
+  it('redo brings her back with her faces', async () => {
+    const { api, app, aliceFaces } = await sentToAbby();
+    api.onPatch(RESTORE).replyOnce(200, { applied: [], skipped: [], hidden_people: [ABBY] });
+    await act(async () => { await app().performUndo(); });
+    api.onPatch(RESTORE).replyOnce(200, { applied: [], skipped: [] });
+
+    await act(async () => { await app().performRedo(); });
+
+    expect(abby(app)).toMatchObject({ person_name: 'Abby', num_faces: 2, num_unverified_faces: 2 });
+    expect(aliceFaces()).toBe(1);
+    const people = app().state.people;
+    expect([...people].sort(app().compareNames)).toEqual(people);  // back in name order
+    // And she's kept in the list from then on.
+    act(() => { app().mergePeoplePage([{ ...APP_PEOPLE[2], id: ABBY, person_name: 'Abby', num_faces: 7 }]); });
+    expect(abby(app)).toMatchObject({ num_faces: 7 });
+  });
+
+  it('a refused redo (someone else has her name now) leaves her out', async () => {
+    const { api, app } = await sentToAbby();
+    api.onPatch(RESTORE).replyOnce(200, { applied: [], skipped: [], hidden_people: [ABBY] });
+    await act(async () => { await app().performUndo(); });
+    api.onPatch(RESTORE).replyOnce(409, { error: 'Someone else is now named "Abby". Rename them, then try again.' });
+
+    await act(async () => { await app().performRedo(); });
+
+    expect(abby(app)).toBeUndefined();
+    expect(app().state.undoError).toBe('Couldn\'t redo "Sent 2 faces to Abby": Someone else is now named "Abby". Rename them, then try again.');
+  });
+
+  it('an undo that hides nobody (she had other faces too) keeps her', async () => {
+    const { api, app } = await sentToAbby();
+    api.onPatch(RESTORE).reply(200, { applied: [], skipped: [], hidden_people: [] });
+    await act(async () => { await app().performUndo(); });
+    expect(abby(app)).toMatchObject({ num_faces: 0 });
   });
 });
 

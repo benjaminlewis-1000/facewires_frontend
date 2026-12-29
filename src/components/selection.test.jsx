@@ -3,7 +3,7 @@
 // L7 (folder list edge cases).
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { tabSwitchState, renamePerson } from './picasaScreen';
 import PersonSidebar from './personSidebar';
 import FolderSidebar from './folderSidebar';
@@ -99,6 +99,28 @@ describe('PersonSidebar selection', () => {
     // "Only Unverified" hides Unassigned and anyone with nothing to verify.
     const { setSource } = renderSidebar({ selectedId: UNASSIGNED.id, only_unverified: true });
     expect(setSource).toHaveBeenCalledWith('person', ALICE.url, ALICE.id, expect.any(Number));
+  });
+});
+
+describe('PersonSidebar right-click menu', () => {
+  const menuItems = () => [...document.querySelectorAll('.contexify_item')].map(e => e.textContent.trim());
+
+  it('offers rename and merge for a person, and calls back with who it was', async () => {
+    const onRenamePerson = vi.fn();
+    const onMergePerson = vi.fn();
+    renderSidebar({ onRenamePerson, onMergePerson });
+    fireEvent.contextMenu(rowFor('Alice'));
+    await waitFor(() => expect(menuItems()).toEqual(['Rename person', 'Merge into...']));
+    fireEvent.click(screen.getByText('Merge into...'));
+    expect(onMergePerson).toHaveBeenCalledWith(ALICE.id, 'Alice');
+  });
+
+  it('offers nothing for Unassigned or .ignore, which can be neither renamed nor merged (AUDIT.md Q16)', async () => {
+    renderSidebar({ onRenamePerson: vi.fn(), onMergePerson: vi.fn() });
+    fireEvent.contextMenu(rowFor('Unassigned'));
+    fireEvent.contextMenu(rowFor('.ignore'));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(menuItems()).toEqual([]);
   });
 });
 

@@ -723,8 +723,10 @@ class PicasaScreen extends React.Component{
     this.openMergeModal = this.openMergeModal.bind(this)
     this.closeMergeModal = this.closeMergeModal.bind(this)
     this.submitMerge = this.submitMerge.bind(this)
-    // People merged away this session (see applyMergeLocally).
-    this._mergedAwayIds = new Set()
+    // People the server hid this session - merged away (applyMergeLocally),
+    // or created by an action that was then undone (hideUndonePeople).
+    // mergePeoplePage keeps them out of the list.
+    this._hiddenPersonIds = new Set()
 
     this.pushUndoable = this.pushUndoable.bind(this)
     this.performUndo = this.performUndo.bind(this)
@@ -1206,8 +1208,9 @@ class PicasaScreen extends React.Component{
   // so each page's real counts render as soon as that page lands,
   // instead of waiting for every page to finish.
   mergePeoplePage(rows){
-    // A page fetched before a merge still lists the merged-away person.
-    rows = rows.filter(r => !this._mergedAwayIds.has(r.id))
+    // A page fetched before a merge (or an undo that hid someone) still
+    // lists that person.
+    rows = rows.filter(r => !this._hiddenPersonIds.has(r.id))
     if (rows.length === 0) return
     this.setState(prevState => {
       const byId = new Map(rows.map(r => [r.id, r]))
@@ -1698,12 +1701,12 @@ class PicasaScreen extends React.Component{
   // by what the server says moved. Then the real counts are re-read - the
   // server drops its cached people list on a merge, so straight away. A
   // people-list page already on its way from before the merge mustn't put
-  // the source back, hence _mergedAwayIds (see mergePeoplePage).
+  // the source back, hence _hiddenPersonIds (see mergePeoplePage).
   applyMergeLocally(record, reverse){
     const { sourceId, targetId, sourcePerson, moved } = record.context
     const sign = reverse ? -1 : 1
-    if (reverse) this._mergedAwayIds.delete(sourceId)
-    else this._mergedAwayIds.add(sourceId)
+    if (reverse) this._hiddenPersonIds.delete(sourceId)
+    else this._hiddenPersonIds.add(sourceId)
     this.setState(prevState => {
       let people = prevState.people.map(p => p.id !== targetId ? p : {
         ...p,
@@ -1845,6 +1848,39 @@ class PicasaScreen extends React.Component{
     return gallery.applyUndoRedoPatch(faceIds, hide)
   }
 
+  // Undoing a send to a new person leaves that person with no faces, and the
+  // server hides them (reply.hidden_people) and deletes them a day later -
+  // so their name is free again. They leave the list here too: left in, the
+  // person search would offer the hidden person for that name instead of
+  // "Create new person", and the server would refuse the send. Their row is
+  // kept on the record for a redo, which the server only allows while the
+  // name is still free.
+  hideUndonePeople(record, hiddenIds){
+    if (hiddenIds.length === 0) return
+    const hidden = new Set(hiddenIds)
+    hiddenIds.forEach(id => this._hiddenPersonIds.add(id))
+    this.setState(prevState => {
+      const rows = prevState.people.filter(p => hidden.has(p.id))
+      const undoStack = prevState.undoStack.map(r => r.id === record.id ? { ...r, hiddenPeople: rows } : r)
+      return { people: prevState.people.filter(p => !hidden.has(p.id)), undoStack }
+    })
+  }
+
+  // A redo brought the person back on the server (it refuses otherwise):
+  // their row comes back, with the faces the redo gave them.
+  unhideRedonePeople(record){
+    const rows = record.hiddenPeople || []
+    if (rows.length === 0) return
+    const ids = new Set(rows.map(p => p.id))
+    rows.forEach(p => this._hiddenPersonIds.delete(p.id))
+    this.setState(prevState => {
+      const missing = rows.filter(p => !prevState.people.some(q => q.id === p.id))
+      return missing.length ? { people: prevState.people.concat(missing).sort(compareNames) } : null
+    })
+    // The counts moved before the reply, while the row was still out.
+    this.updatePersonCounts(record.forwardDeltas.filter(d => ids.has(d.id)))
+  }
+
   performUndo(){
     return this.stepUndoHistory(true)
   }
@@ -1903,6 +1939,8 @@ class PicasaScreen extends React.Component{
         const moved = record.faceIds.filter(id => !skipped.has(id))
         this._historyVersion = (this._historyVersion || 0) + 1
         this.setState({ undoPointer: reverse ? undoPointer - 1 : undoPointer + 1, undoBusy: false })
+        if (reverse) this.hideUndonePeople(record, (reply && reply.hidden_people) || [])
+        else this.unhideRedonePeople(record)
         if (skipped.size){
           const m = record.faceIds.length
           this.setState({

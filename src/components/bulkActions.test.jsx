@@ -132,6 +132,20 @@ describe('Gallery bulk action outcome', () => {
     expect(reverted).toEqual(negateDeltas(applied));
     expect(onApiError).toHaveBeenCalledTimes(1);
     expect(onApiError.mock.calls[0][0]).toMatch(/didn't go through for 2 faces/);
+    expect(onApiError.mock.calls[0][0]).toMatch(/Please try again\.$/);
+  });
+
+  it('on a refusal with a reason, says the server\'s reason instead of "try again"', async () => {
+    const api = mockApi();
+    const reason = 'That person was merged into someone else. Reload the page to see the merged person.';
+    api.onPatch(BULK).reply(409, { error: reason });
+    const { gallery, onApiError } = renderGallery();
+
+    await act(async () => { await gallery().runBulkOperation('confirm_proposed', [101, 102]); });
+
+    expect(gallery().state.hidden).toEqual([]);
+    expect(onApiError.mock.calls[0][0]).toBe(
+      `"confirm proposed" didn't go through for 2 faces - they're back in the grid. ${reason}`);
   });
 
   it('keeps tiles hidden on success', async () => {
@@ -187,5 +201,42 @@ describe('creating a person the server refuses', () => {
     await waitFor(() => expect(onApiError).toHaveBeenCalledTimes(1));
     expect(onApiError.mock.calls[0][0]).toBe(
       'Couldn\'t create new person "bob": Someone named "Bob" already exists. The face is back in the grid.');
+  });
+});
+
+describe('sending to a person the server refuses', () => {
+  function renderSend(onApiError, onRestoreFaces) {
+    const ref = React.createRef();
+    render(
+      <MutableSelect ref={ref} peopleOptions={[]} get_unique_list={() => [101, 102]} face_id={101}
+        type='unassigned_tab' current_person_id={UNASSIGNED} unassigned_person_id={UNASSIGNED}
+        ignore_person_id={IGNORE} ignore_tab={false} setInvisible={() => {}}
+        updatePersonCounts={() => {}} updatePersonList={() => {}} onRestoreFaces={onRestoreFaces}
+        onApiError={onApiError} onRecordUndo={() => {}} />
+    );
+    return ref;
+  }
+
+  it('shows the server\'s reason, e.g. that person was merged away in another tab', async () => {
+    const api = mockApi();
+    const reason = 'That person was merged into someone else or removed. Reload the page to see the current list of people.';
+    api.onPatch(BULK).reply(409, { error: reason });
+    const onApiError = vi.fn();
+    const onRestoreFaces = vi.fn();
+    const ref = renderSend(onApiError, onRestoreFaces);
+    act(() => { ref.current.assignPerson('Bob', BOB, true); });
+    await waitFor(() => expect(onApiError).toHaveBeenCalledTimes(1));
+    expect(onApiError.mock.calls[0][0]).toBe(`Couldn't send 2 faces to "Bob": ${reason} They're back in the grid.`);
+    expect(onRestoreFaces).toHaveBeenCalledWith([101, 102]);
+  });
+
+  it('with no reason, says to try again', async () => {
+    const api = mockApi();
+    api.onPatch(BULK).reply(400, {});
+    const onApiError = vi.fn();
+    const ref = renderSend(onApiError, () => {});
+    act(() => { ref.current.assignPerson('Bob', BOB, true); });
+    await waitFor(() => expect(onApiError).toHaveBeenCalledTimes(1));
+    expect(onApiError.mock.calls[0][0]).toBe('Couldn\'t send 2 faces to "Bob". They\'re back in the grid - please try again.');
   });
 });

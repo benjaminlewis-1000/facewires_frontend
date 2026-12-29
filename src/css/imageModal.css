@@ -144,6 +144,13 @@
   color: #197d9c;
 }
 
+/* Back/Cancel while a merge is on its way (the dialog can't close then). */
+.renameModalActions .renameCancelBtn:disabled {
+  color: #8ebfce;
+  border-color: #8ebfce;
+  cursor: default;
+}
+
 .modalImage{
 
   width: 90%;

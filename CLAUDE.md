@@ -167,8 +167,15 @@ an `undo_token` (none means no face changed).
   nothing) the press is dropped. Two quick presses undo two steps, in order.
 - Undo/redo requests share `faceActions.js`'s one-at-a-time queue with every face action
   (`createPersonFromFace` too), so an undo always reaches the server after what it undoes.
-- Undoing a send to a **new** person moves the faces back; the new person stays, empty (and so
-  hidden from the sidebar), until there's a way to delete people (audit plan step 4).
+- Undoing a send to a **new** person moves the faces back, and the server hides the now-empty
+  person (`Person.remove_after`) and deletes them a day later, so the name is free again. Its
+  restore reply lists them in `hidden_people`; `picasaScreen.jsx`'s `hideUndonePeople` drops
+  them from `state.people` (left in, the person search would offer the hidden person for that
+  name instead of "Create new person", and the server refuses a send to a hidden person) and
+  keeps their row on the record; a redo (`unhideRedonePeople`) puts it back. The server refuses
+  that redo if someone else has taken the name meanwhile.
+- **Merges are on the same stack** (since 2026-12-29): a record of `kind: 'merge'` holds counts
+  (`faceCount`), not face ids, and goes through `stepMergeHistory` - see "Merge into…" below.
 - Toolbar buttons + Ctrl+Z/Ctrl+Y live in `tabular_menu.jsx`/`picasaScreen.jsx`; undoing/redoing
   more than `BULK_CONFIRM_THRESHOLD` (10) faces asks for confirmation first.
 
@@ -612,27 +619,34 @@ its behavior, don't assume this file's history describes what's live.
     fresh short-TTL one silently replaced it (something re-triggered a
     non-remembered login) - that distinction is the next real diagnostic
     step, not yet done.
-- Feature follow-up, blocked on backend: "Merge into..." (personSidebar.jsx
-  context menu -> picasaScreen.jsx's submitMerge) currently only
-  reassigns the source person's *confirmed* faces (num_faces) to the
-  target, via a loop of the existing per-face assign_face_to_person
-  PATCH. It deliberately leaves the source's possible/unconfirmed
-  matches (num_possibilities) alone, since converting them to confirmed
-  faces on the target would be presumptuous. What's actually wanted:
-  reassign those possible matches to the target too, but *still as
-  possible matches* (not auto-confirmed) - there's no backend endpoint
-  for "change which person a proposed/possible match candidate is
-  against" without confirming it. Needs that endpoint built before the
-  frontend can do this; submitMerge is the place to wire it up once it
-  exists.
-- Feature follow-up, blocked on backend: after a merge, the source
-  person's now-empty record isn't actually deleted on the backend -
-  `finishMerge` (picasaScreen.jsx) only removes it from the frontend's
-  local `state.people`. It stays hidden (fetchPeopleList already filters
-  out num_faces===0 people other than the two special names), but sits
-  as an orphan row server-side indefinitely. Needs a delete-person
-  endpoint; once it exists, call it from finishMerge (or right after the
-  reassignment loop in submitMerge) to actually clean up the source.
+- **"Merge into…" in one request (2026-12-29, AUDIT.md H3/M9, plan step 4).** The sidebar's
+  right-click menu (`personSidebar.jsx`; not offered on Unassigned/`.ignore`) opens
+  `picasaScreen.jsx`'s `MergeModal`: pick the target, then a confirm step that says what moves
+  (`GET /people/<id>/merge_preview/` -> `mergeSummary`). Merge is one
+  `POST /people/<source>/merge/ {target_id}` (`faceActions.js`'s `mergePeople`, in the
+  one-at-a-time face queue, `MERGE_TIMEOUT_MS` 120s, `request_id` reused across retries). On the
+  server (django_picasa_dev `api/person_merge.py`), in one transaction: every face declared to
+  the source moves and **stays verified or not**; the source's suggestions become the target's,
+  in the same slot, still suggestions; "not the source" becomes "not the target" (except on a
+  face that's now the target's); the source is hidden (`Person.remove_after`) and deleted a day
+  later; the target keeps their own name/birthday/gender/photo. It used to be one
+  `assign_face_to_person` PATCH per face, for the first 2,000 only, un-verifying each one and
+  leaving suggestions and the empty source behind.
+  - Locally (`applyMergeLocally`): the source row goes, the target's counts move by the reply's
+    counts, a gallery showing the source switches to the target, one showing the target reloads,
+    and the people list is re-read at once (the server drops its cached list on a merge).
+    `_hiddenPersonIds` keeps a people-list page fetched before the merge from bringing the
+    source back.
+  - The dialog swallows key presses (window capture-phase listener) so gallery hotkeys and
+    Ctrl+Z can't fire behind it; Escape closes it; it can't be closed mid-merge. A refusal shows
+    the server's reason; no reply at all says the merge may or may not have happened.
+  - Undo/redo: see "Undo/redo" above. Undo is `POST /people/undo_merge/ {undo_token}` (the
+    bundle is ~35 bytes per face changed: 1.7MB for the biggest person, so that endpoint has its
+    own 64MB body cap instead of Django's 2.5MB); faces changed since stay with the target and a
+    notice says how many. Redo is a fresh merge whose reply replaces the record.
+  - Measured on prod in rolled-back transactions (2026-12-29): merging the biggest person
+    (33,120 faces + 14,887 suggestions) took ~15-20s, its undo ~17s, every face back exactly.
+  - Tests: `merge.test.jsx`; backend `api/tests/test_person_merge.py`.
 - Done 2026-12-26: `verify_face` is undoable like every other action - undo
   restores the face's earlier `validated`/`verification_cluster_group` from the
   undo bundle, so no separate "un-verify" endpoint was needed (see "Undo/redo"
@@ -648,12 +662,6 @@ its behavior, don't assume this file's history describes what's live.
   (which only ever renders once), most collections are still photo-only, and
   a "0 / 0 (0.00%)" pair of bars on every one of those cards would just be
   noise across a 2-3-per-row grid.
-- Minor known gap: undoing an "assign to other person" that created a
-  *brand-new* person (via `face_to_new_person`) puts the faces back exactly
-  (since 2026-12-26) but doesn't delete that new person server-side - same
-  underlying gap as the merge orphan-record issue above (no delete-person
-  endpoint yet; audit plan step 4). The frontend just decrements its count back
-  to 0 locally; it'll sit as an empty orphan row until that endpoint exists.
 - **Tools tab: "Upload Photos"** (built 2026-09-11, backend's `api/upload_views.py`
   deployed 2026-09-10) - drag-and-drop or a file-picker button, any number of files
   at once (including a `.zip` of files), each tracked as its own independent job.
