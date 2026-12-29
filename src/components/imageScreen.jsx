@@ -5,7 +5,6 @@ import React from 'react';
 import store from 'store';
 import Gallery from './gallery'
 import ErrorBoundary from './errorBoundary'
-import { withRetry } from './apiRetry';
 import { useContextMenu, Menu, Item } from 'react-contexify';
 import 'react-contexify/ReactContexify.css';
 
@@ -60,7 +59,8 @@ class ImageScreen extends React.PureComponent{
       loading_definite: true,
       loading_poss: true,
       loading: true,
-      active: false,
+      // Person ids whose "Further Images Unlikely" change is on its way.
+      unlikelySaving: {},
       imagery_ids: [],
       possible_ids: [],
       access_key: store.get('access_key'),
@@ -146,7 +146,6 @@ class ImageScreen extends React.PureComponent{
     this._ignoreReviewFetchGeneration = 0
 
     this.toggle_unlikely = this.toggle_unlikely.bind(this)
-    this.handleCheckbox = this.handleCheckbox.bind(this)
     this.bumpHighlightVersion = this.bumpHighlightVersion.bind(this)
     this.openRename = this.openRename.bind(this)
     this.openBirthDate = this.openBirthDate.bind(this)
@@ -494,26 +493,23 @@ class ImageScreen extends React.PureComponent{
     return (this.props.folders || []).find(f => f.id === this.props.api_id) || null
   }
 
+  // "Further Images Unlikely" (AUDIT.md M11/L4). PicasaScreen's
+  // setPersonFurtherUnlikely sends the value wanted rather than "flip it",
+  // so a retry can't flip it back, shows it at once and puts it back if the
+  // request fails. The box stays disabled until the reply, so two quick
+  // clicks can't reach the server out of order.
   toggle_unlikely(){
     const person = this.getSelectedPerson()
-    if (!person) return
-    var id_num = person.id
-    var toggle_url = store.get('api_url') + '/people/' + id_num + '/toggle_further_unlikely/'
-    var old_unlikely = person.further_images_unlikely
-
-    person.further_images_unlikely = !old_unlikely
-    this.setState(prevState => ({ active: !prevState.active }))
-
-    withRetry(() => axiosInstance.put(toggle_url))
-      .then(response => {})
-      .catch(error => {
-        console.log("Error in toggle unlikely", error)
-        this.props.onApiError && this.props.onApiError("Couldn't toggle 'further images unlikely' — please try again.")
-      })
-  }
-
-  handleCheckbox(e) {
-    this.setState(prevState => ({ active: !prevState.active }));
+    if (!person || !this.props.onSetFurtherUnlikely) return
+    const id = person.id
+    if (this.state.unlikelySaving[id]) return
+    this.setState(prevState => ({ unlikelySaving: { ...prevState.unlikelySaving, [id]: true } }))
+    this.props.onSetFurtherUnlikely(id, !person.further_images_unlikely)
+      .finally(() => this.setState(prevState => {
+        const unlikelySaving = { ...prevState.unlikelySaving }
+        delete unlikelySaving[id]
+        return { unlikelySaving }
+      }))
   }
 
   bumpHighlightVersion() {
@@ -552,15 +548,11 @@ class ImageScreen extends React.PureComponent{
       // fall back to the same "no photo" placeholder Unassigned already
       // uses, rather than adding a second one.
       var selectedName = `${selectedFolder.top_level_name} (${selectedFolder.year})`
-      var further_unlikely = false
       var highlight_img = <img src='https://peoplefacts.com/wp-content/uploads/2014/06/mystery-person.png' alt="highlight" className='highlight_img' />
     }else if ( !selectedPerson ){
       selectedName = 'Unassigned'
-      further_unlikely = false
       highlight_img = <img src='https://peoplefacts.com/wp-content/uploads/2014/06/mystery-person.png' alt="highlight" className='highlight_img' />
     }else{
-      further_unlikely = selectedPerson.further_images_unlikely
-      this.state.active = further_unlikely
       selectedName = selectedPerson.person_name
       var id_num = selectedPerson.id
       var id_url = store.get('api_url') + '/keyed_image/face_highlight/?access_key='
@@ -718,18 +710,20 @@ class ImageScreen extends React.PureComponent{
                 </svg>
               )}
             </button>
-          ) : (
-            <span className='no_classify_checkbox'>
+          ) : selectedPerson ? (
+            // Not on Unassigned (selectedPerson is null there): it has no
+            // person row to set this on.
+            <label className='no_classify_checkbox'>
                 &emsp;&emsp;&emsp;
                 <input type="checkbox"
-                    checked={this.state.active}
-                    onClick={this.toggle_unlikely}
-                    onChange={this.handleCheckbox}>
+                    checked={!!selectedPerson.further_images_unlikely}
+                    disabled={!!this.state.unlikelySaving[selectedPerson.id]}
+                    onChange={this.toggle_unlikely}>
                 </input>
                 &nbsp;
                 Further Images Unlikely
-            </span>
-          )}
+            </label>
+          ) : null}
           {this.props.tab === 'People' && this.props.only_unverified && (
             // Groups this person's unverified faces by
             // Face.verification_cluster_group (see gallery.jsx) instead

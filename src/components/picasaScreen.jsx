@@ -193,6 +193,9 @@ class RenameModal extends React.Component {
   }
 
   handleConfirm(){
+    // Enter goes through here too, and the Confirm button being disabled
+    // doesn't stop it (AUDIT.md L14).
+    if (this.props.submitting) return;
     this.props.onSubmit(this.state.value);
   }
 
@@ -255,11 +258,13 @@ class BirthDateModal extends React.Component {
   }
 
   handleConfirm(){
-    if (!this.state.value) return;
+    // See RenameModal's: Enter ignores the disabled button (AUDIT.md L14).
+    if (this.props.submitting || !this.state.value) return;
     this.props.onSubmit(this.state.value);
   }
 
   handleClear(){
+    if (this.props.submitting) return;
     this.props.onSubmit(null);
   }
 
@@ -710,6 +715,7 @@ class PicasaScreen extends React.Component{
     this.updatePersonList = this.updatePersonList.bind(this)
     this.updatePersonCounts = this.updatePersonCounts.bind(this)
     this.updatePersonName = this.updatePersonName.bind(this)
+    this.setPersonFurtherUnlikely = this.setPersonFurtherUnlikely.bind(this)
     this.fetchPeopleList = this.fetchPeopleList.bind(this)
     this.retryInitialLoad = this.retryInitialLoad.bind(this)
     this.openRenameModal = this.openRenameModal.bind(this)
@@ -1553,6 +1559,27 @@ class PicasaScreen extends React.Component{
     }))
   }
 
+  // The header's "Further Images Unlikely" checkbox (imageScreen.jsx). Sends
+  // the value wanted, not "flip it", so a retry after a lost reply can't
+  // flip it back (AUDIT.md M11/L4). Shown at once; put back if the request
+  // fails. Always resolves.
+  setPersonFurtherUnlikely(id, value){
+    const show = v => this.setState(prevState => ({
+      people: prevState.people.map(person =>
+        person.id === id ? { ...person, further_images_unlikely: v } : person
+      )
+    }))
+    show(value)
+    const url = store.get('api_url') + '/people/' + id + '/toggle_further_unlikely/'
+    return withRetry(() => axiosInstance.put(url, { value }))
+      .then(() => {})
+      .catch(error => {
+        show(!value)
+        const reason = error.response && error.response.data && error.response.data.error
+        this.reportActionError(`Couldn't change "Further Images Unlikely"${reason ? `: ${reason}` : ' - please try again.'}`)
+      })
+  }
+
   // Shared rename trigger for both the sidebar list buttons
   // (personSidebar.jsx) and the selected person's name in the header
   // (imageScreen.jsx) - lives here since both are siblings under this
@@ -1588,6 +1615,7 @@ class PicasaScreen extends React.Component{
   }
 
   submitRename(rawValue){
+    if (this.state.renameSubmitting) return
     const newName = rawValue.trim()
     if (!newName){
       this.setState({ renameError: 'Name cannot be empty.' })
@@ -1617,6 +1645,7 @@ class PicasaScreen extends React.Component{
   // null (its Clear button) - both are exactly what set_birth_date
   // expects as the request body, no parsing needed here.
   submitBirthDate(rawValue){
+    if (this.state.birthDateSubmitting) return
     const id_num = this.state.birthDatePersonId
     const url = store.get('api_url') + '/people/' + id_num + '/set_birth_date/'
 
@@ -2405,6 +2434,7 @@ class PicasaScreen extends React.Component{
           updatePersonCounts={this.updatePersonCounts}
           onRenamePerson={this.openRenameModal}
           onSetBirthDate={this.openBirthDateModal}
+          onSetFurtherUnlikely={this.setPersonFurtherUnlikely}
           onRecordUndo={this.pushUndoable}
           refreshVersion={this.state.refreshVersion}
           galleryRef={this.galleryRef}
