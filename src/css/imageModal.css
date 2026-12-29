@@ -87,6 +87,26 @@
   cursor: pointer;
 }
 
+/* The merge dialog's confirm step (picasaScreen.jsx MergeModal). */
+.mergeModalSummary {
+  margin: 0 0 10px 0;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.mergeModalNote {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #555;
+}
+
+.mergeModalProgress {
+  margin-top: 10px;
+  font-size: 13px;
+  color: #197d9c;
+}
+
 .renameModalError {
   color: #c0392b;
   font-size: 13px;

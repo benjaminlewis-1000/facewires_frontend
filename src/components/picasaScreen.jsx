@@ -20,7 +20,9 @@ import { startVisibleRefresh } from './backgroundRefresh'
 import axiosInstance from './axios_setup'
 import { isAuthFailure, takeLastBounceDiagnostic } from './authRedirect';
 import { withRetry } from './apiRetry';
-import { restoreFaceState, faceRequestsInFlight, whenFaceRequestsSettle } from './faceActions';
+import {
+  restoreFaceState, faceRequestsInFlight, whenFaceRequestsSettle, mergePeople, undoMergePeople, fetchMergePreview,
+} from './faceActions';
 import { DELTA_FIELDS, negateDeltas } from './countDeltas';
 import {
   sha256Hex, sha256OfFile, isVideoFile, isActiveUpload, hasAcceptedExtension, uploadSingleShot,
@@ -308,77 +310,146 @@ class BirthDateModal extends React.Component {
   }
 }
 
-// Same "own its keystroke state locally" reasoning as RenameModal above.
-// Reuses the .item/.item:hover styling from image_tile.css (already
-// imported by this file) that mutableSelect.jsx's person-search dropdown
-// uses, for a consistent look, though this is a plain always-open list
-// in a modal rather than an absolutely-positioned dropdown - no
-// flip/positioning logic needed here.
-class MergeModal extends React.Component {
+const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`
+
+// The merge dialog's "what moves" line, from GET /people/<id>/merge_preview/
+// (null while it's loading, 'error' if it failed). Exported for tests.
+export function mergeSummary(preview, sourceName){
+  if (preview === null) return 'Counting faces…'
+  if (preview === 'error') return `Couldn't count ${sourceName}'s faces, but the merge moves all of them.`
+  const { faces, verified, suggestions } = preview
+  if (faces === 0 && suggestions === 0) return `${sourceName} has no faces or suggestions, so merging just removes them.`
+  const parts = []
+  if (faces > 0) parts.push(`${plural(faces, 'face')} (${verified.toLocaleString('en-US')} verified)`)
+  if (suggestions > 0) parts.push(plural(suggestions, 'suggestion'))
+  return `This moves ${parts.join(' and ')}.`
+}
+
+// The undo record for a merge (POST /people/<id>/merge/'s reply). A merge
+// moves every face of a person, so it holds counts rather than face ids, and
+// the source person's sidebar row, to put back on undo. Exported for tests.
+export function mergeUndoRecord(reply, sourcePerson){
+  return {
+    kind: 'merge',
+    label: `Merged ${reply.source.person_name} into ${reply.target.person_name}`,
+    faceIds: [],
+    faceCount: reply.faces + reply.suggestions,
+    undoTokens: [reply.undo_token],
+    context: {
+      sourceId: reply.source.id, targetId: reply.target.id,
+      targetName: reply.target.person_name, sourcePerson,
+      moved: { faces: reply.faces, verified: reply.verified, suggestions: reply.suggestions },
+    },
+    forwardDeltas: [],
+  }
+}
+
+// Pick who to merge into, then confirm (AUDIT.md H3/M9, plan step 4). The
+// merge is one request: every face moves, verified faces stay verified, the
+// source's suggestions become the target's (still unconfirmed), and the
+// target keeps its own details. Reuses the .item/.item:hover styling from
+// image_tile.css that mutableSelect.jsx's person search uses.
+//
+// While it's open, a window capture-phase listener keeps key presses from
+// reaching the document - the gallery's hotkeys and Ctrl+Z listen there, and
+// the confirm step has no text box to absorb them. Escape closes it.
+// Typing in the search box still works: that's the input event, not keydown.
+export class MergeModal extends React.Component {
   constructor(props){
     super(props);
-    this.state = { filterValue: '' };
+    this.state = { filterValue: '', target: null };
     this.handleChange = this.handleChange.bind(this);
-    this.handleKeyDown = this.handleKeyDown.bind(this);
+    this.handleWindowKeyDown = this.handleWindowKeyDown.bind(this);
+  }
+
+  componentDidMount(){
+    window.addEventListener('keydown', this.handleWindowKeyDown, true);
+  }
+
+  componentWillUnmount(){
+    window.removeEventListener('keydown', this.handleWindowKeyDown, true);
+  }
+
+  handleWindowKeyDown(e){
+    e.stopPropagation();
+    if (e.key === 'Escape') this.props.onCancel();
   }
 
   handleChange(e){
     this.setState({ filterValue: e.target.value });
   }
 
-  handleKeyDown(e){
-    if (e.key === 'Escape') this.props.onCancel();
+  renderPicker(){
+    // Escape regex special characters so a stray "(" etc. in the search
+    // box can't throw a SyntaxError out of `new RegExp`.
+    const escaped = this.state.filterValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, 'i');
+    const options = this.props.people
+      .filter(p => p.id !== this.props.sourceId && p.id !== this.props.unassignedId && p.id !== this.props.ignorePersonId)
+      .filter(p => re.test(p.person_name));
+    return (
+      <>
+        <h3>Merge "{this.props.sourceName}" into...</h3>
+        <input
+          type="text"
+          autoFocus
+          placeholder="Search people..."
+          value={this.state.filterValue}
+          onChange={this.handleChange}
+        />
+        <div className='mergeModalList'>
+          {options.map(p => (
+            <div key={p.id} className='item' onClick={() => this.setState({ target: p })}>
+              {p.person_name}
+            </div>
+          ))}
+        </div>
+      </>
+    );
+  }
+
+  renderConfirm(){
+    const { target } = this.state;
+    const { sourceName, submitting } = this.props;
+    return (
+      <>
+        <h3>Merge "{sourceName}" into "{target.person_name}"?</h3>
+        <p className='mergeModalSummary'>{mergeSummary(this.props.preview, sourceName)}</p>
+        <p className='mergeModalNote'>
+          Verified faces stay verified, and suggestions stay suggestions. {target.person_name} keeps
+          their own birthday, gender and photo; {sourceName}'s are dropped. You can undo this (Ctrl+Z)
+          for a day.
+        </p>
+        {submitting && <div className='mergeModalProgress'>Merging…</div>}
+      </>
+    );
   }
 
   render(){
-    // Escape regex special characters so a stray "(" etc. in the search
-    // box can't throw a SyntaxError out of `new RegExp` and crash the
-    // modal - mutableSelect.jsx's equivalent filter doesn't bother with
-    // this, but there's no reason not to be safe here.
-    const escaped = this.state.filterValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(escaped, 'gi');
-    const options = this.props.people
-      .filter(p => p.id !== this.props.sourceId && p.id !== this.props.unassignedId && p.id !== this.props.ignorePersonId)
-      .filter(p => p.person_name.match(re));
-
+    const { target } = this.state;
+    const { submitting } = this.props;
     return (
       <div className='Overlay RenameOverlay' onClick={this.props.onCancel}>
-        <div className='renameModal' onClick={(e) => e.stopPropagation()}>
-          <h3>Merge "{this.props.sourceName}" into...</h3>
-          {this.props.submitting ? (
-            <div>
-              Merging {this.props.progress.total > 0 ? `${this.props.progress.done} of ${this.props.progress.total}` : '...'}
-            </div>
-          ) : (
-            <>
-              <input
-                type="text"
-                autoFocus
-                placeholder="Search people..."
-                value={this.state.filterValue}
-                onChange={this.handleChange}
-                onKeyDown={this.handleKeyDown}
-              />
-              <div className='mergeModalList'>
-                {options.map(p => (
-                  <div
-                    key={p.id}
-                    className='item'
-                    onClick={() => this.props.onSubmit(p.id, p.person_name)}
-                  >
-                    {p.person_name}
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
+        <div className='renameModal' role='dialog' aria-label='Merge people' onClick={(e) => e.stopPropagation()}>
+          {target ? this.renderConfirm() : this.renderPicker()}
           {this.props.error && (
             <div className='renameModalError'>{this.props.error}</div>
           )}
           <div className='renameModalActions'>
-            <button className='renameCancelBtn' disabled={this.props.submitting} onClick={this.props.onCancel}>
+            {target && (
+              <button className='renameCancelBtn' disabled={submitting} onClick={() => this.setState({ target: null })}>
+                Back
+              </button>
+            )}
+            <button className='renameCancelBtn' disabled={submitting} onClick={this.props.onCancel}>
               Cancel
             </button>
+            {target && (
+              <button className='renameConfirmBtn' autoFocus disabled={submitting}
+                onClick={() => this.props.onSubmit(target.id)}>
+                Merge
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -467,7 +538,9 @@ class PicasaScreen extends React.Component{
       mergeSourceName: '',
       mergeError: '',
       mergeSubmitting: false,
-      mergeProgress: { done: 0, total: 0 },
+      // What the merge would move (fetchMergePreview): null while loading,
+      // 'error' if that failed.
+      mergePreview: null,
 
       // Undo/redo history for face actions (every bulk action and
       // send-to-other-person) - see CLAUDE.md and pushUndoable/
@@ -650,6 +723,8 @@ class PicasaScreen extends React.Component{
     this.openMergeModal = this.openMergeModal.bind(this)
     this.closeMergeModal = this.closeMergeModal.bind(this)
     this.submitMerge = this.submitMerge.bind(this)
+    // People merged away this session (see applyMergeLocally).
+    this._mergedAwayIds = new Set()
 
     this.pushUndoable = this.pushUndoable.bind(this)
     this.performUndo = this.performUndo.bind(this)
@@ -1131,6 +1206,8 @@ class PicasaScreen extends React.Component{
   // so each page's real counts render as soon as that page lands,
   // instead of waiting for every page to finish.
   mergePeoplePage(rows){
+    // A page fetched before a merge still lists the merged-away person.
+    rows = rows.filter(r => !this._mergedAwayIds.has(r.id))
     if (rows.length === 0) return
     this.setState(prevState => {
       const byId = new Map(rows.map(r => [r.id, r]))
@@ -1559,7 +1636,8 @@ class PicasaScreen extends React.Component{
   // Shared merge trigger, same reasoning as openRenameModal above.
   // Refuses to open on the two special people (Unassigned/.ignore) -
   // "merge all their faces into someone else" doesn't make sense for
-  // either of those buckets.
+  // either of those buckets (the server refuses them too). Fetches what the
+  // merge would move, for the confirm step.
   openMergeModal(id, currentName){
     if (id === this.state.unassigned_id || id === this.state.ignore_person_id) return
     this.setState({
@@ -1568,107 +1646,127 @@ class PicasaScreen extends React.Component{
       mergeSourceName: currentName,
       mergeError: '',
       mergeSubmitting: false,
-      mergeProgress: { done: 0, total: 0 },
+      mergePreview: null,
     })
+    fetchMergePreview(id)
+      .then(preview => { if (this.state.mergeSourceId === id) this.setState({ mergePreview: preview }) })
+      .catch(error => {
+        console.warn('Merge preview failed', error?.message || error)
+        if (this.state.mergeSourceId === id) this.setState({ mergePreview: 'error' })
+      })
   }
 
   closeMergeModal(){
-    // Don't let the modal be dismissed mid-merge - there's no cancel
-    // for in-flight PATCH requests, and closing would just orphan the
-    // progress state with no way to tell if it finished.
+    // Not while the merge is on its way - closing would hide whether it
+    // went through.
     if (this.state.mergeSubmitting) return
     this.setState({ showMergeModal: false, mergeError: '' })
   }
 
-  // There's no bulk person-merge endpoint on the backend - this reassigns
-  // every one of the source person's already-declared faces to the
-  // target, one PATCH per face (same call mutableSelect.jsx's
-  // "send to other person" uses for a single face), concurrency-capped
-  // the same way picasaScreen's own pagination fetches are. Doesn't touch
-  // the source's unconfirmed/possible matches (num_possibilities) -
-  // those are just proposed guesses, not actually the source person's
-  // faces yet, so silently confirming them onto the target as part of a
-  // merge would be presumptuous.
-  //
-  // TODO (blocked on backend): the actually-wanted behavior is to also
-  // reassign the source's possible/unconfirmed matches to the target,
-  // but *still as possible matches* rather than auto-confirming them -
-  // there's no endpoint yet for "repoint a proposed match's candidate
-  // person" without confirming it (assign_face_to_person always
-  // confirms). Once that endpoint exists: fetch the source's face_poss
-  // ids the same way as face_declared below, and reassign them via the
-  // new endpoint in a second mapWithConcurrency pass. See CLAUDE.md.
-  submitMerge(targetId, targetName){
+  // One request (AUDIT.md H3/M9, plan step 4, 2026-12-28). It used to be one
+  // assign_face_to_person PATCH per face, for the first 2,000 faces only,
+  // un-verifying each one and leaving the source's suggestions and the empty
+  // source person behind. The server does the whole merge in one
+  // transaction, so a refusal or a server error means nothing changed.
+  submitMerge(targetId){
     const sourceId = this.state.mergeSourceId
-    if (targetId === sourceId) return
+    if (targetId === sourceId || this.state.mergeSubmitting) return
+    const sourcePerson = this.state.people.find(p => p.id === sourceId)
 
     this.setState({ mergeSubmitting: true, mergeError: '' })
-
-    const face_list_url = store.get('api_url') + '/paginate_obj_ids/' + sourceId + '/face_declared'
-
-    axiosInstance.get(face_list_url)
-      .then(response => {
-        const faceIds = response.data.id_list || []
-        this.setState({ mergeProgress: { done: 0, total: faceIds.length } })
-
-        if (faceIds.length === 0){
-          this.finishMerge(sourceId, targetId)
-          return
-        }
-
-        let completed = 0
-        return mapWithConcurrency(faceIds, PAGINATION_CONCURRENCY, (faceId) => {
-          const assign_url = store.get('api_url') + '/faces/' + faceId + '/assign_face_to_person/'
-          return withRetry(() => axiosInstance.patch(assign_url, { declared_name_key: targetId }))
-            .then(() => {
-              completed += 1
-              this.setState({ mergeProgress: { done: completed, total: faceIds.length } })
-            })
-        }).then(() => {
-          this.finishMerge(sourceId, targetId)
-        })
+    return mergePeople(sourceId, targetId)
+      .then(reply => {
+        const record = mergeUndoRecord(reply, sourcePerson)
+        this.setState({ showMergeModal: false, mergeSubmitting: false })
+        this.applyMergeLocally(record, false)
+        this.pushUndoable(record)
       })
       .catch(error => {
-        console.log("Error in merge", error)
+        console.warn('Merge failed', error?.message || error)
+        const reason = error?.response?.data?.error
         this.setState({
           mergeSubmitting: false,
-          mergeError: "Couldn't complete the merge - some faces may have already moved. Check both people before retrying.",
+          mergeError: reason || (error?.response
+            ? "Couldn't merge - nothing was changed. Please try again."
+            : "Couldn't reach the server, so the merge may or may not have gone through. Reload the page to check before trying again."),
         })
       })
   }
 
-  // Applies the merge locally (moves the source's face counts onto the
-  // target and drops the now-empty source from the sidebar) rather than
-  // waiting on a full people-list refetch, same immediacy reasoning as
-  // updatePersonCounts/updatePersonName. Safe to remove the source
-  // outright here (unlike a generic refetch) since personSidebar.jsx and
-  // imageScreen.jsx both now track the selected person by id rather than
-  // array position, so the removal can't silently point either at the
-  // wrong person.
-  //
-  // TODO (blocked on backend): this only removes the source from the
-  // frontend's list - fetchPeopleList already filters out num_faces===0
-  // people (except the two special names) so it won't reappear, but the
-  // now-empty person record itself is never actually deleted on the
-  // backend and will sit there as an orphan. Needs a delete-person
-  // endpoint; once it exists, call it here (or right after the merge
-  // completes) instead of/alongside this local-only removal. See
-  // CLAUDE.md.
-  finishMerge(sourceId, targetId){
+  // Shows a merge (or its undo, reverse=true) in the sidebar straight away:
+  // the source row goes (or comes back), and the target's face counts move
+  // by what the server says moved. Then the real counts are re-read - the
+  // server drops its cached people list on a merge, so straight away. A
+  // people-list page already on its way from before the merge mustn't put
+  // the source back, hence _mergedAwayIds (see mergePeoplePage).
+  applyMergeLocally(record, reverse){
+    const { sourceId, targetId, sourcePerson, moved } = record.context
+    const sign = reverse ? -1 : 1
+    if (reverse) this._mergedAwayIds.delete(sourceId)
+    else this._mergedAwayIds.add(sourceId)
     this.setState(prevState => {
-      const source = prevState.people.find(p => p.id === sourceId)
-      const movedFaces = source ? source.num_faces : 0
-      const movedUnverified = source ? source.num_unverified_faces : 0
-
-      const people = prevState.people
-        .filter(p => p.id !== sourceId)
-        .map(p => p.id === targetId
-          ? { ...p, num_faces: p.num_faces + movedFaces, num_unverified_faces: p.num_unverified_faces + movedUnverified }
-          : p
-        )
-
-      return { people, showMergeModal: false, mergeSubmitting: false }
+      let people = prevState.people.map(p => p.id !== targetId ? p : {
+        ...p,
+        num_faces: Math.max(0, (p.num_faces || 0) + sign * moved.faces),
+        num_unverified_faces: Math.max(0, (p.num_unverified_faces || 0) + sign * (moved.faces - moved.verified)),
+      })
+      if (!reverse){
+        people = people.filter(p => p.id !== sourceId)
+      }else if (sourcePerson && !people.some(p => p.id === sourceId)){
+        people = people.concat([sourcePerson]).sort(compareNames)
+      }
+      const update = { people }
+      // Looking at the merged-away person: show who they were merged into.
+      if (!reverse && prevState.api_id === sourceId){
+        const target = people.find(p => p.id === targetId)
+        if (target) Object.assign(update, { api_source: target.url, api_id: targetId, ...subviewFlags(null) })
+      }
+      return update
     })
+    if (this.state.api_id === targetId || (reverse && this.state.api_id === sourceId)) this.bumpRefreshVersion()
+    this.fetchPeopleList()
+  }
+
+  // Undo/redo of a merge (stepUndoHistory hands these over). Undo sends the
+  // merge's bundle to /people/undo_merge/: the source comes back, and each
+  // face goes back unless it's changed since. Redo is a fresh merge, which
+  // also moves anything tagged to the source after the undo; its reply
+  // replaces the record (new bundle, new counts).
+  stepMergeHistory(record, index, reverse){
+    const verb = reverse ? 'undo' : 'redo'
+    this.setState({ undoBusy: true, undoError: '', undoNotice: '' })
+    const call = reverse
+      ? undoMergePeople(record.undoTokens[0])
+      : mergePeople(record.context.sourceId, record.context.targetId)
+    return call
+      .then(reply => {
+        const updated = reverse ? record : { ...mergeUndoRecord(reply, record.context.sourcePerson), id: record.id }
+        this._historyVersion = (this._historyVersion || 0) + 1
+        this.setState(prevState => {
+          const undoStack = prevState.undoStack.slice()
+          if (undoStack[index] && undoStack[index].id === record.id) undoStack[index] = updated
+          return { undoStack, undoPointer: reverse ? index - 1 : index, undoBusy: false }
+        })
+        this.applyMergeLocally(updated, reverse)
+        const skipped = (reverse && reply && reply.skipped) || []
+        if (skipped.length){
+          const total = skipped.length + (reply.applied || 0)
+          this.setState({
+            undoNotice: `${skipped.length} of ${plural(total, 'face')} had changed since "${record.label}", so ` +
+              `${skipped.length === 1 ? 'it was' : 'they were'} left with ${record.context.targetName}.`,
+          })
+        }
+      })
+      .catch(error => {
+        console.log(`Error ${verb === 'undo' ? 'undoing' : 'redoing'} merge`, record, error)
+        const reason = error?.response?.data?.error
+        this.setState({
+          undoBusy: false,
+          undoError: reason
+            ? `Couldn't ${verb} "${record.label}": ${reason}`
+            : `Couldn't ${verb} "${record.label}" - nothing was changed. Please try again.`,
+        })
+      })
   }
 
   // Records one undoable action. Called from gallery.jsx's runBulkOperation
@@ -1787,10 +1885,13 @@ class PicasaScreen extends React.Component{
     const record = undoStack[index]
     const verb = reverse ? 'undo' : 'redo'
 
-    if (record.faceIds.length > BULK_CONFIRM_THRESHOLD){
-      const ok = window.confirm(`${reverse ? 'Undo' : 'Redo'} "${record.label}"? This affects ${record.faceIds.length} faces.`)
+    // A merge's record holds a count, not face ids.
+    const faceCount = record.faceCount ?? record.faceIds.length
+    if (faceCount > BULK_CONFIRM_THRESHOLD){
+      const ok = window.confirm(`${reverse ? 'Undo' : 'Redo'} "${record.label}"? This affects ${faceCount.toLocaleString('en-US')} faces.`)
       if (!ok) return
     }
+    if (record.kind === 'merge') return this.stepMergeHistory(record, index, reverse)
 
     const deltas = reverse ? negateDeltas(record.forwardDeltas) : record.forwardDeltas
     this.setState({ undoBusy: true, undoError: '', undoNotice: '' })
@@ -2411,7 +2512,7 @@ class PicasaScreen extends React.Component{
                   ignorePersonId={this.state.ignore_person_id}
                   error={this.state.mergeError}
                   submitting={this.state.mergeSubmitting}
-                  progress={this.state.mergeProgress}
+                  preview={this.state.mergePreview}
                   onCancel={this.closeMergeModal}
                   onSubmit={this.submitMerge}
                 />

@@ -1515,7 +1515,10 @@ class Gallery extends React.Component{
         console.warn('Bulk operation failed:', action_type, error?.message || error)
         updateCounts(negateDeltas(deltas))
         this.restoreFaces(faceIds)
-        this.handleApiError(`"${action_type.replace(/_/g, ' ')}" didn't go through for ${facesText(n)} - ${n === 1 ? "it's" : "they're"} back in the grid. Please try again.`)
+        // The server's reason when it gave one (e.g. this page still shows
+        // a person who's since been merged into someone else).
+        const reason = error?.response?.data?.error
+        this.handleApiError(`"${action_type.replace(/_/g, ' ')}" didn't go through for ${facesText(n)} - ${n === 1 ? "it's" : "they're"} back in the grid. ${reason || 'Please try again.'}`)
       })
   }
 

@@ -48,18 +48,26 @@ function newRequestId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-// Sends one face-changing PATCH in its turn. Retried on a network error or
+// A merge moves every face of a person in one request - a couple of seconds
+// for the biggest people, so this is only a safety margin.
+export const MERGE_TIMEOUT_MS = 120000;
+
+// Sends one face-changing request in its turn. Retried on a network error or
 // 5xx. Each try carries the same request_id, so if a reply was lost after
 // the server had already done the work, the retry gets that original reply
 // back instead of running again. axios-retry is off for these calls, so
 // withRetry's retries are the only ones.
-function queuedPatch(path, body) {
+function queuedSend(method, path, body, timeout = BULK_TIMEOUT_MS) {
   const url = store.get('api_url') + path;
   const withId = { ...body, request_id: newRequestId() };
-  return enqueue(() => withRetry(() => axiosInstance.patch(url, withId, {
-    timeout: BULK_TIMEOUT_MS,
+  return enqueue(() => withRetry(() => axiosInstance[method](url, withId, {
+    timeout,
     'axios-retry': { retries: 0 },
   })).then(response => response.data));
+}
+
+function queuedPatch(path, body) {
+  return queuedSend('patch', path, body);
 }
 
 // Resolves to the server's reply: { operation, applied: [{id, before, after}],
@@ -82,6 +90,30 @@ export function bulkFaceOperation(actionType, faceIds, currentPersonId) {
 // behind any face action still in flight, like every other face change.
 export function restoreFaceState(undoTokens, direction) {
   return queuedPatch('/faces/restore/', { undo_tokens: undoTokens, direction });
+}
+
+// Merge person sourceId into targetId, in one request (AUDIT.md H3/M9, plan
+// step 4): every face declared to the source moves to the target and stays
+// verified or not; the source's suggestions become the target's, still
+// unconfirmed; the source is hidden and deleted by the server a day later.
+// Resolves to { source, target, faces, verified, suggestions, rejections,
+// remove_after, undo_token }. Queued like every other face change.
+export function mergePeople(sourceId, targetId) {
+  return queuedSend('post', `/people/${sourceId}/merge/`, { target_id: targetId }, MERGE_TIMEOUT_MS);
+}
+
+// Undo a merge, given its undo_token: the source comes back and each face
+// goes back to how it was, unless it's changed since. Resolves to { source,
+// target, applied (a count), skipped: [{id, reason}] }. Redo is mergePeople
+// again.
+export function undoMergePeople(undoToken) {
+  return queuedSend('post', '/people/undo_merge/', { undo_token: undoToken }, MERGE_TIMEOUT_MS);
+}
+
+// What merging this person would move: { faces, verified, suggestions,
+// rejections }. Read-only, so not queued.
+export function fetchMergePreview(sourceId) {
+  return axiosInstance.get(store.get('api_url') + `/people/${sourceId}/merge_preview/`).then(r => r.data);
 }
 
 // "Send to other person" for any number of faces, in one request (AUDIT.md
