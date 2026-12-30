@@ -1967,7 +1967,16 @@ class PicasaScreen extends React.Component{
         const skipped = new Set(((reply && reply.skipped) || []).map(s => s.id))
         const moved = record.faceIds.filter(id => !skipped.has(id))
         this._historyVersion = (this._historyVersion || 0) + 1
-        this.setState({ undoPointer: reverse ? undoPointer - 1 : undoPointer + 1, undoBusy: false })
+        // From where the record is now, not the pointer as it was when the
+        // request went out (AUDIT.md L2). Nothing can be recorded while an
+        // undo is on its way today - every recorded action shares the face
+        // request queue, so it's sent, answered and recorded after this -
+        // but this doesn't depend on that.
+        this.setState(prevState => {
+          const at = prevState.undoStack.findIndex(r => r.id === record.id)
+          if (at === -1) return { undoBusy: false }
+          return { undoPointer: reverse ? at - 1 : at, undoBusy: false }
+        })
         if (reverse) this.hideUndonePeople(record, (reply && reply.hidden_people) || [])
         else this.unhideRedonePeople(record)
         if (skipped.size){

@@ -24,6 +24,20 @@ const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
 const MODAL_PREFETCH_AHEAD = 10
 const MODAL_PREFETCH_BEHIND = 2
 
+// Tile type for each of Gallery's three id groups (buildItems).
+const GROUP_TYPES = ['defined', 'proposed', 'ignore_review']
+
+// True when `list` begins with every element of `prefix`, in order.
+// Exported for tests.
+export function startsWith(list, prefix){
+  if (list === prefix) return true
+  if (list.length < prefix.length) return false
+  for (let i = 0; i < prefix.length; i++){
+    if (list[i] !== prefix[i]) return false
+  }
+  return true
+}
+
 // True when a keystroke is going into something the user is typing in -
 // every gallery hotkey ignores those (see _handleKeyDown). Exported for tests.
 export function isTypingTarget(target){
@@ -268,12 +282,10 @@ class Gallery extends React.Component{
     this.tileSize = tileSize
     this.rowButtonWidth = rowButtonWidth
 
-    // Every loaded item across img_ids/poss_ids, as [combinedIndex, faceId,
-    // type] triples - built once up front (buildItems) rather than trickled
-    // in via infinite-scroll pagination, since ImageScreen already fetched
-    // the *entire* id list before ever mounting a Gallery (see CLAUDE.md).
-    // Virtualization (react-window's List, in render() below) is what
-    // keeps the DOM small, not withholding data from itemsRef.
+    // Every loaded item across the id props, as [position, faceId, type]
+    // triples (buildItems). Virtualization (react-window's List, in
+    // render() below) is what keeps the DOM small, not withholding data
+    // from itemsRef.
     this.itemsRef = []
     this._typeById = {}
     this._idToIndex = {}
@@ -402,75 +414,146 @@ class Gallery extends React.Component{
     this.restoreFaces = this.restoreFaces.bind(this)
   }
 
-  // Builds itemsRef/_typeById from img_ids/poss_ids - see the constructor
-  // comment above. Called again from componentDidUpdate if those props
-  // actually change underneath an already-mounted Gallery (in practice
-  // ImageScreen unmounts/remounts Gallery on every person/tab switch - see
-  // its own `!this.state.loading` render gate - so this mostly won't fire,
-  // but is cheap and correct to keep as a defensive fallback).
+  // Builds itemsRef/_typeById/_idToIndex (and the cluster tables) from the
+  // id props. Runs at mount and from componentDidUpdate whenever one of
+  // those props changes - which, since galleries stream in after their
+  // first page, is once per background page.
+  //
+  // Three groups, in this order: confirmed faces (img_ids, 'defined'),
+  // suggestions (poss_ids, 'proposed') and ignore_review_ids (2026-11-16,
+  // 'ignore_review': flagged .ignore faces whose classifier-ranked
+  // next-best guess, poss_ident2, is this person - see computeVisibleRows
+  // for their divider and own rows). On Unassigned every tile is
+  // 'unassigned_tab' whatever its group.
+  //
+  // ImageScreen streams each group in page by page, always adding to the
+  // end of it, and this used to rebuild everything for every page: O(n)
+  // per page, O(n^2) per load. Measured 2026-12-29 (AUDIT.md E9) on a
+  // 100,000-suggestion .ignore in a headless browser: 1.6s of the 3.4s of
+  // main-thread work while it loaded, in ~37 stalls of 70-125ms. So a page
+  // that only extends groups builds tiles for its new ids alone
+  // (extendItems); tiles after the group that grew are renumbered, since a
+  // tile's index is its position in itemsRef. Anything else - another
+  // person, a sort or filter restart (the group empties first), any
+  // shrink - rebuilds from scratch (rebuildItems).
   buildItems(){
-    // ignore_review_ids (2026-11-16) - a third group, appended after the
-    // normal defined/proposed faces: flagged .ignore faces whose
-    // classifier-ranked next-best guess (poss_ident2) is this person. See
-    // computeVisibleRows for how these get a divider and their own rows
-    // instead of packing into the main grid.
-    const ignoreReviewIds = this.props.ignore_review_ids || []
-    const combined_list = this.props.img_ids.concat(this.props.poss_ids).concat(ignoreReviewIds)
-    const imgs_len = this.props.img_ids.length
-    const possEnd = imgs_len + this.props.poss_ids.length
-    const items = []
-    const typeById = {}
+    const sources = [this.props.img_ids || [], this.props.poss_ids || [], this.props.ignore_review_ids || []]
+    if (!this.extendItems(sources)) this.rebuildItems(sources)
+  }
 
-    for (let j = 0; j < combined_list.length; j++){
-      const value = combined_list[j]
-      let type
-      if (this.props.current_person_id === this.props.unassigned_person_id){
-        // Unassigned itself should never actually have ignore_review
-        // entries (poss_ident2 is always a real candidate person, never
-        // the Unassigned sentinel) - this override already forces every
-        // tile to this one type regardless of group, kept as-is.
-        type = 'unassigned_tab'
-      } else if (j < imgs_len) {
-        type = 'defined'
-      } else if (j < possEnd) {
-        type = 'proposed'
-      } else {
-        type = 'ignore_review'
-      }
-      items.push([j, value, type])
-      typeById[value] = type
-    }
+  groupType(group){
+    // Unassigned never actually has ignore_review entries (poss_ident2 is
+    // always a real candidate person, never the Unassigned sentinel).
+    if (this.props.current_person_id === this.props.unassigned_person_id) return 'unassigned_tab'
+    return GROUP_TYPES[group]
+  }
 
-    this.itemsRef = items
-    this._typeById = typeById
+  rebuildItems(sources){
+    this._groups = [[], [], []]
+    this._typeById = {}
     this._idToIndex = {}
-    for (const [idx, faceId] of items) this._idToIndex[faceId] = idx
+    this._clusterOrder = []
+    this._clusterMembers = {}
+    this._groupIdByFace = {}
+    this._clusterFirstSeen = {}
+    let position = 0
+    for (let group = 0; group < 3; group++){
+      const type = this.groupType(group)
+      for (const faceId of sources[group]){
+        this._groups[group].push([position, faceId, type])
+        this._typeById[faceId] = type
+        this._idToIndex[faceId] = position
+        position++
+      }
+    }
+    this.itemsRef = this._groups[0].concat(this._groups[1], this._groups[2])
+    this._itemSources = sources
+    this._itemsPersonId = this.props.current_person_id
+    this.addToClusters(this.itemsRef)
+  }
 
-    // Verify screen "Group by cluster" mode - groups faces by
-    // Face.verification_cluster_group (this.props.clusterGroups,
-    // {faceId: groupId} from PersonParamView's face_declared response,
-    // only populated when only_unverified=true). _clusterOrder is
-    // group ids sorted largest-first (biggest wins reviewed first),
-    // fixed once here rather than recomputed as clusters get resolved,
-    // so advanceToNextCluster can walk forward by position without the
-    // list reordering underneath it. A face with no entry in
-    // clusterGroups is a singleton and never appears in _clusterMembers -
-    // see getGridDisplayItems.
-    const clusterOrder = []
-    const clusterMembers = {}
-    const groupIdByFace = {}
+  // Returns false (caller rebuilds) unless every group's new id list starts
+  // with exactly the ids it had before.
+  extendItems(sources){
+    const before = this._itemSources
+    if (!before || this._itemsPersonId !== this.props.current_person_id) return false
+    for (let group = 0; group < 3; group++){
+      if (!startsWith(sources[group], before[group])) return false
+    }
+    let firstGrown = -1
+    const added = []
+    for (let group = 0; group < 3; group++){
+      const oldLength = before[group].length
+      if (sources[group].length === oldLength) continue
+      if (firstGrown === -1) firstGrown = group
+      const type = this.groupType(group)
+      for (let i = oldLength; i < sources[group].length; i++){
+        const faceId = sources[group][i]
+        const item = [-1, faceId, type]  // position set below
+        this._groups[group].push(item)
+        this._typeById[faceId] = type
+        added.push(item)
+      }
+    }
+    this._itemSources = sources
+    if (firstGrown === -1) return true
+
+    // Everything from the first new tile on gets its position (new tiles,
+    // and the later groups' tiles, which moved along by the new ones).
+    let position = 0
+    for (let group = 0; group < firstGrown; group++) position += this._groups[group].length
+    position += before[firstGrown].length
+    for (let group = firstGrown; group < 3; group++){
+      const items = this._groups[group]
+      const start = group === firstGrown ? before[firstGrown].length : 0
+      for (let i = start; i < items.length; i++){
+        const item = items[i]
+        if (item[0] === -1){
+          item[0] = position  // a new tile, not rendered anywhere yet
+        } else if (item[0] !== position){
+          // A moved tile gets a new array: rows already rendered hold the
+          // old one.
+          items[i] = [position, item[1], item[2]]
+        }
+        this._idToIndex[item[1]] = position
+        position++
+      }
+    }
+    this.itemsRef = this._groups[0].concat(this._groups[1], this._groups[2])
+    this.addToClusters(added)
+    return true
+  }
+
+  // Verify screen "Group by cluster" mode - groups faces by
+  // Face.verification_cluster_group (this.props.clusterGroups,
+  // {faceId: groupId} from PersonParamView's face_declared response, only
+  // populated when only_unverified=true; each page carries its own faces'
+  // groups). _clusterOrder is group ids sorted largest-first (biggest wins
+  // reviewed first, equal sizes in the order their first face appears); it
+  // only changes as pages stream in, not as clusters get resolved, so
+  // advanceToNextCluster can walk forward by position. A face with no
+  // entry in clusterGroups is a singleton and never appears in
+  // _clusterMembers - see getGridDisplayItems.
+  addToClusters(items){
     const clusterGroups = this.props.clusterGroups || {}
+    let grew = false
     for (const [, faceId] of items){
       const groupId = clusterGroups[String(faceId)]
       if (groupId === undefined || groupId === null) continue
-      if (!(groupId in clusterMembers)){ clusterMembers[groupId] = []; clusterOrder.push(groupId) }
-      clusterMembers[groupId].push(faceId)
-      groupIdByFace[faceId] = groupId
+      if (!(groupId in this._clusterMembers)){
+        this._clusterMembers[groupId] = []
+        this._clusterFirstSeen[groupId] = this._clusterOrder.length
+        this._clusterOrder.push(groupId)
+      }
+      this._clusterMembers[groupId].push(faceId)
+      this._groupIdByFace[faceId] = groupId
+      grew = true
     }
-    clusterOrder.sort((a, b) => clusterMembers[b].length - clusterMembers[a].length)
-    this._clusterOrder = clusterOrder
-    this._clusterMembers = clusterMembers
-    this._groupIdByFace = groupIdByFace
+    if (grew){
+      const members = this._clusterMembers
+      const firstSeen = this._clusterFirstSeen
+      this._clusterOrder.sort((a, b) => (members[b].length - members[a].length) || (firstSeen[a] - firstSeen[b]))
+    }
   }
 
   clusterMembers(groupId){
@@ -1125,7 +1208,11 @@ class Gallery extends React.Component{
 
     if (added_id !== undefined){
         const thisIdx = uniq_selected.indexOf(added_id)
-        uniq_selected.splice(thisIdx, 1)
+        // indexOf is -1 when the clicked tile isn't selected, and
+        // splice(-1, 1) would drop the LAST selected face instead
+        // (AUDIT.md L27): an action on an unselected tile left one of the
+        // selected faces out.
+        if (thisIdx !== -1) uniq_selected.splice(thisIdx, 1)
         uniq_selected = uniq_selected.concat(added_id)
     }
 
@@ -1443,9 +1530,25 @@ class Gallery extends React.Component{
       return;
     }
 
-    const uniq_selected = this.get_unique_list(face_id)
+    const uniq_selected = this.actionableFaces(action_type, this.get_unique_list(face_id))
     this.unselectAll()
     this.runBulkOperation(action_type, uniq_selected)
+  }
+
+  // A right-click action goes to the whole selection, so hiding it on tiles
+  // where it doesn't make sense (lazyImg.jsx's tileMenuItems, AUDIT.md L20)
+  // isn't enough: these leave out the selected faces it would be wrong for.
+  // - Verify: only faces assigned to this person, not ones merely suggested.
+  // - Send to ignore, in .ignore's own gallery: not faces already in .ignore
+  //   (it would re-assign them and drop their verified flag).
+  actionableFaces(action_type, faceIds){
+    if (action_type === 'verify_face'){
+      return faceIds.filter(id => this._typeById[id] !== 'proposed' && this._typeById[id] !== 'ignore_review')
+    }
+    if (action_type === 'close_unassigned' && this.props.current_person_id === this.props.ignore_person_id){
+      return faceIds.filter(id => this._typeById[id] !== 'defined')
+    }
+    return faceIds
   }
 
   // Shared tail end of every bulk face operation: apply the local

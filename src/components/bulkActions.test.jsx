@@ -8,6 +8,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, act, waitFor } from '@testing-library/react';
 import Gallery from './gallery';
 import MutableSelect from './mutableSelect';
+import { tileMenuItems } from './lazyImg';
 import { bulkFaceOperation, BULK_TIMEOUT_MS } from './faceActions';
 import { negateDeltas } from './countDeltas';
 import { mockApi } from '../test/mockApi';
@@ -238,5 +239,83 @@ describe('sending to a person the server refuses', () => {
     act(() => { ref.current.assignPerson('Bob', BOB, true); });
     await waitFor(() => expect(onApiError).toHaveBeenCalledTimes(1));
     expect(onApiError.mock.calls[0][0]).toBe('Couldn\'t send 2 faces to "Bob". They\'re back in the grid - please try again.');
+  });
+});
+
+// AUDIT.md L20: right-click actions that don't make sense on a tile aren't
+// offered, and aren't applied to selected faces they'd be wrong for.
+describe('right-click actions by tile', () => {
+  it('offers each action only where it makes sense', () => {
+    expect(tileMenuItems('defined', false)).toEqual({ remove: true, sendToIgnore: true, sendToOther: true, verify: true, highlight: true });
+    // Only suggested for this person: the face is still Unassigned's.
+    for (const type of ['proposed', 'ignore_review']) {
+      expect(tileMenuItems(type, false)).toEqual({ remove: true, sendToIgnore: true, sendToOther: true, verify: false, highlight: false });
+    }
+    expect(tileMenuItems('unassigned_tab', false)).toEqual({ remove: false, sendToIgnore: true, sendToOther: true, verify: false, highlight: false });
+    // .ignore's own gallery: already-ignored faces can't be "sent to ignore".
+    expect(tileMenuItems('defined', true)).toEqual({ remove: true, sendToIgnore: false, sendToOther: true, verify: true, highlight: true });
+    expect(tileMenuItems('proposed', true)).toEqual({ remove: true, sendToIgnore: true, sendToOther: true, verify: false, highlight: false });
+  });
+
+  it('Verify leaves out selected faces that are only suggested', async () => {
+    const api = mockApi();
+    api.onPatch(BULK).reply(...ok([1]));
+    const { gallery } = renderGallery({ img_ids: [1, 2], poss_ids: [101], unlabeled: false });
+    act(() => { gallery().setState({ imgsSelected: [2, 101] }); });
+    await act(async () => { gallery().api_action('verify_face', 1); });
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    expect(JSON.parse(api.history.patch[0].data).face_id_list.sort()).toEqual([1, 2]);
+  });
+
+  it('a selection of only suggested faces sends nothing', async () => {
+    const api = mockApi();
+    const { gallery } = renderGallery({ img_ids: [1], poss_ids: [101, 102], unlabeled: false });
+    act(() => { gallery().setState({ imgsSelected: [101] }); });
+    await act(async () => { gallery().api_action('verify_face', 102); });
+    expect(api.history.patch).toHaveLength(0);
+  });
+
+  it('Send to ignore in .ignore\'s gallery leaves out faces already there', async () => {
+    const api = mockApi();
+    api.onPatch(BULK).reply(...ok([101]));
+    const { gallery } = renderGallery({ current_person_id: IGNORE, img_ids: [1, 2], poss_ids: [101], unlabeled: false });
+    act(() => { gallery().setState({ imgsSelected: [1, 2] }); });
+    await act(async () => { gallery().api_action('close_unassigned', 101); });
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    expect(JSON.parse(api.history.patch[0].data).face_id_list).toEqual([101]);
+  });
+
+  it('elsewhere, Send to ignore still goes to the whole selection', async () => {
+    const api = mockApi();
+    api.onPatch(BULK).reply(...ok([1, 101]));
+    const { gallery } = renderGallery({ img_ids: [1], poss_ids: [101], unlabeled: false });
+    act(() => { gallery().setState({ imgsSelected: [1] }); });
+    await act(async () => { gallery().api_action('close_unassigned', 101); });
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    expect(JSON.parse(api.history.patch[0].data).face_id_list.sort()).toEqual([1, 101]);
+  });
+});
+
+// AUDIT.md L27: acting on a tile that isn't selected, while others are,
+// used to drop the last selected face (splice(-1, 1)).
+describe('an action on an unselected tile', () => {
+  it('goes to every selected face plus that tile', async () => {
+    const api = mockApi();
+    api.onPatch(BULK).reply(...ok([101, 102, 103]));
+    const { gallery } = renderGallery();
+    act(() => { gallery().setState({ imgsSelected: [101, 102] }); });
+    await act(async () => { gallery().api_action('confirm_proposed', 103); });
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    expect(JSON.parse(api.history.patch[0].data).face_id_list.sort()).toEqual([101, 102, 103]);
+  });
+
+  it('a selected tile is sent once', async () => {
+    const api = mockApi();
+    api.onPatch(BULK).reply(...ok([101, 102]));
+    const { gallery } = renderGallery();
+    act(() => { gallery().setState({ imgsSelected: [101, 102] }); });
+    await act(async () => { gallery().api_action('confirm_proposed', 102); });
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    expect(JSON.parse(api.history.patch[0].data).face_id_list).toEqual([101, 102]);
   });
 });

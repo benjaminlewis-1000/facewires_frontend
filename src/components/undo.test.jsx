@@ -417,6 +417,31 @@ describe('undo pressed while an action is still on its way', () => {
     expect(app().state.undoPointer).toBe(0);
   });
 
+  // AUDIT.md L2: an action made while an undo is on its way used to leave
+  // the history pointer off by one. It's sent after the undo (one queue),
+  // so it's recorded after the undo has stepped back: the undone entry is
+  // gone from the history and the new action sits on top, with nothing to
+  // redo.
+  it('an action made while an undo is on its way goes on top of the history afterwards', async () => {
+    const { api, app } = await mountApp();
+    act(() => { app().pushUndoable(confirmRecord('first')); app().pushUndoable(confirmRecord('second')); });
+    let releaseUndo;
+    api.onPatch(RESTORE).replyOnce(() => new Promise(resolve => { releaseUndo = resolve; }));
+    api.onPatch(BULK).reply(...reply([101, 102], { token: 'new' }));
+
+    act(() => { app().performUndo(); });
+    await waitFor(() => expect(api.history.patch).toHaveLength(1));
+    startAction(app);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(api.history.patch).toHaveLength(1);  // the action waits behind the undo
+
+    releaseUndo([200, { applied: [], skipped: [] }]);
+    await waitFor(() => expect(app().state.undoStack.map(r => r.undoTokens[0])).toEqual(['first', 'new']));
+    expect(bodies(api.history.patch).map(b => b.undo_tokens || 'action')).toEqual([['second'], 'action']);
+    expect(app().state.undoPointer).toBe(1);
+    expect(app().state.undoBusy).toBe(false);
+  });
+
   it('pressing undo twice quickly undoes two steps, in order', async () => {
     const { api, app } = await mountApp();
     act(() => { app().pushUndoable(confirmRecord('first')); app().pushUndoable(confirmRecord('second')); });

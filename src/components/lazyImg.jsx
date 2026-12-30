@@ -8,6 +8,29 @@ import 'react-contexify/ReactContexify.css';
 import { withRetry } from './apiRetry';
 import axiosInstance from './axios_setup';
 
+// Which right-click actions make sense on a tile (AUDIT.md L20), from its
+// type in Gallery (buildItems): 'defined' = assigned to the person whose
+// gallery this is; 'proposed'/'ignore_review' = only suggested for them
+// (the face is still Unassigned's); 'unassigned_tab' = Unassigned's own
+// gallery. Every tile used to get every item:
+// - Verify face set "verified" on a face that isn't this person's.
+// - Set as highlight image sets the photo of the face's ASSIGNED person,
+//   so on a suggested tile it changed Unassigned's photo, not this person's.
+// - Remove from person on an Unassigned tile recorded "not Unassigned".
+// - Send to ignore on a face already in .ignore re-assigned it, dropping its
+//   verified flag.
+// Exported for tests.
+export function tileMenuItems(type, ignoreTab){
+  const assigned = type === 'defined'
+  return {
+    remove: type !== 'unassigned_tab',
+    sendToIgnore: !(ignoreTab && assigned),
+    sendToOther: true,
+    verify: assigned,
+    highlight: assigned,
+  }
+}
+
 class LazyImage extends React.PureComponent {
   constructor(props) {
     super(props);
@@ -88,6 +111,9 @@ class LazyImage extends React.PureComponent {
   render() {
     // Unique menu id per image instance to avoid collisions
     const menuId = `menu-face-${this.props.face_id}-${this.props.index}`;
+    // props.type, not state.type: state.type switches to 'unassigned_tab'
+    // while the tile's person search is open.
+    const menuItems = tileMenuItems(this.props.type, this.props.ignore_tab);
 
     // True only when this MutableSelect is mounting because the user just
     // explicitly asked to reassign this specific face (right-click "Send
@@ -180,21 +206,29 @@ class LazyImage extends React.PureComponent {
             that assumes plain viewport-relative fixed positioning. */}
         {!this.props.isFolderTile && createPortal(
           <Menu id={menuId}>
-            <Item onClick={ () => this.props.api_action('close_assigned', this.props.face_id) }>
-              Remove from person
-            </Item>
-            <Item onClick={ () => this.props.api_action('close_unassigned', this.props.face_id) }>
-              Send to ignore
-            </Item>
+            {menuItems.remove && (
+              <Item onClick={ () => this.props.api_action('close_assigned', this.props.face_id) }>
+                Remove from person
+              </Item>
+            )}
+            {menuItems.sendToIgnore && (
+              <Item onClick={ () => this.props.api_action('close_unassigned', this.props.face_id) }>
+                Send to ignore
+              </Item>
+            )}
             <Item onClick={ this.otherAssignment }>
               Send to other person
             </Item>
-            <Item onClick={ () => this.props.api_action('verify_face', this.props.face_id) }>
-              Verify face
-            </Item>
-            <Item onClick={ this.set_as_thumbnail }>
-              Set as highlight image
-            </Item>
+            {menuItems.verify && (
+              <Item onClick={ () => this.props.api_action('verify_face', this.props.face_id) }>
+                Verify face
+              </Item>
+            )}
+            {menuItems.highlight && (
+              <Item onClick={ this.set_as_thumbnail }>
+                Set as highlight image
+              </Item>
+            )}
           </Menu>,
           document.body
         )}

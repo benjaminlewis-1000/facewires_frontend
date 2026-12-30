@@ -647,6 +647,26 @@ its behavior, don't assume this file's history describes what's live.
   - Measured on prod in rolled-back transactions (2026-12-29): merging the biggest person
     (33,120 faces + 14,887 suggestions) took ~15-20s, its undo ~17s, every face back exactly.
   - Tests: `merge.test.jsx`; backend `api/tests/test_person_merge.py`.
+- **Gallery fixes, 2026-12-29 (AUDIT.md E9, L20, L27, L2):**
+  - **Streaming big queues (E9).** `gallery.jsx`'s `buildItems` used to rebuild every tile table
+    for each streamed page (O(n^2) per load). A page that only adds to the end of a group now
+    builds tiles for the new ids alone (`extendItems`); tiles after the group that grew are
+    renumbered (a tile's index is its itemsRef position), moved ones as new arrays. Anything
+    else (a person switch, a sort/filter restart, a shrink) still rebuilds (`rebuildItems`).
+    Headless Chrome, a 100,000-suggestion `.ignore` in 50 pages: 37 stalls (median 69ms, worst
+    124ms) and 3.2s of script went to 1 stall and 1.6s. Tests: `galleryStreaming.test.jsx`
+    compares the streamed tables against a fresh build after every page.
+  - **Right-click menu by tile (L20).** `lazyImg.jsx`'s `tileMenuItems(type, ignoreTab)`: Verify
+    and "Set as highlight image" only on tiles assigned to this person (on a suggested tile the
+    face is Unassigned's, so the highlight went to Unassigned); no "Remove from person" in
+    Unassigned's gallery; no "Send to ignore" on faces already in `.ignore` (it re-assigned them,
+    dropping "verified"). A menu action goes to the whole selection, so `Gallery.actionableFaces`
+    leaves those faces out of it too.
+  - **An action on an unselected tile (L27)** - ✓/✗ or a menu item while other tiles were
+    selected - dropped the last selected face (`get_unique_list`'s `splice(-1, 1)`).
+  - **L2** (undo pointer off by one if an action landed mid-undo) can't happen any more: recorded
+    actions and undos share the face request queue. The pointer update is keyed on the record
+    anyway.
 - Done 2026-12-26: `verify_face` is undoable like every other action - undo
   restores the face's earlier `validated`/`verification_cluster_group` from the
   undo bundle, so no separate "un-verify" endpoint was needed (see "Undo/redo"
