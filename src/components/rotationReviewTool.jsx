@@ -3,6 +3,7 @@ import Modal from 'react-modal';
 import store from 'store';
 import axiosInstance from './axios_setup';
 import { withRetry } from './apiRetry';
+import { reviewRotations } from './faceActions';
 import RowActionButton from './rowActionButton';
 import '../css/rotationReview.css';
 import '../css/imageModal.css';
@@ -22,8 +23,11 @@ import '../css/imageModal.css';
 // "not rotated" - both purely local, no network call - and the pinned
 // per-row button commits everything from the top of the current list
 // through that row in one PATCH, same "this row and everything above it"
-// semantics as Confirm row/Verify row there. There's no undo endpoint, so
-// committing is final.
+// semantics as Confirm row/Verify row there. A commit goes on the app's
+// Undo/Redo history (2026-12-31): undo puts its tiles back at the top of the
+// grid, as they were staged, and the server moves the faces of a photo whose
+// correction it takes back (see rotationUndoRecord below and
+// picasaScreen.jsx's stepRotationHistory).
 //
 // Default presumption: ORIGINAL orientation is correct, not the backend's
 // proposed correction - reversed 2026-11-09 per the user's own call, after
@@ -123,6 +127,31 @@ export function currentDirection(row, visualDeg) {
 // (currentDirection's return value) is untouched.
 export function directionLabel(direction) {
   return direction === 'cw' ? 'Counter-clockwise' : direction === 'ccw' ? 'Clockwise' : direction === 'none' ? 'Original orientation' : '180°'
+}
+
+// "Rotation review: 2 rotated, 21 not rotated" - the Undo button's hover text.
+export function rotationCommitLabel(confirmed, dismissed) {
+  const parts = []
+  if (confirmed) parts.push(`${confirmed} rotated`)
+  if (dismissed) parts.push(`${dismissed} not rotated`)
+  return `Rotation review: ${parts.join(', ') || 'no change'}`
+}
+
+// The undo record for one commit (picasaScreen.jsx's pushUndoable). It keeps
+// the committed rows and how each tile was staged, so an undo can put the
+// tiles back exactly as they were when "Confirm row" was pressed.
+export function rotationUndoRecord(rows, tileState, reply) {
+  const staged = {}
+  rows.forEach(row => { if (tileState[row.id]) staged[row.id] = tileState[row.id] })
+  return {
+    kind: 'rotation',
+    label: rotationCommitLabel(reply.confirmed, reply.dismissed),
+    faceIds: [],
+    imageCount: rows.length,
+    undoTokens: [reply.undo_token],
+    context: { rows, tileState: staged },
+    forwardDeltas: [],
+  }
 }
 
 class RotationReviewTool extends React.Component {
@@ -350,12 +379,17 @@ class RotationReviewTool extends React.Component {
     axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&seed=${this.shuffleSeed}&after=${encodeURIComponent(after)}`)
       .then(response => {
         this.setState(prevState => {
+          // A row an undo already put back (restoreCommittedRows) can come
+          // round again in a later page - keep the one on screen, and how
+          // it's staged.
+          const present = new Set(prevState.rows.map(row => row.id))
+          const fresh = response.data.results.filter(row => !present.has(row.id))
           const tileState = { ...prevState.tileState }
-          response.data.results.forEach(row => {
+          fresh.forEach(row => {
             tileState[row.id] = { dismissed: false, visualDeg: -defaultAngle(row) }
           })
           return {
-            rows: [...prevState.rows, ...response.data.results],
+            rows: [...prevState.rows, ...fresh],
             count: response.data.count,
             nextAfter: response.data.next_after,
             tileState,
@@ -367,6 +401,46 @@ class RotationReviewTool extends React.Component {
         console.error('Error fetching more rotation review rows', error)
         this.setState({ loadingMore: false, loadMoreError: "Couldn't load more - scroll to retry." })
       })
+  }
+
+  // Undo of a commit (picasaScreen.jsx's stepRotationHistory): its tiles
+  // come back at the top of the grid, where a "Confirm row" took them from,
+  // staged as they were. rows: the ones the server put back.
+  restoreCommittedRows(rows, tileState) {
+    this.setState(prevState => {
+      const present = new Set(prevState.rows.map(row => row.id))
+      const back = rows.filter(row => !present.has(row.id))
+      if (back.length === 0) return null
+      const nextTileState = { ...prevState.tileState }
+      const rowBusy = { ...prevState.rowBusy }
+      const rowRejectReason = { ...prevState.rowRejectReason }
+      back.forEach(row => {
+        nextTileState[row.id] = tileState[row.id] || { dismissed: false, visualDeg: -defaultAngle(row) }
+        delete rowBusy[row.id]
+        delete rowRejectReason[row.id]
+      })
+      return {
+        rows: [...back, ...prevState.rows],
+        count: prevState.count + back.length,
+        tileState: nextTileState,
+        rowBusy,
+        rowRejectReason,
+      }
+    })
+    if (this.gridWrapperRef.current) this.gridWrapperRef.current.scrollTop = 0
+  }
+
+  // Redo of a commit: its tiles leave the grid again.
+  removeCommittedRows(ids) {
+    const gone = new Set(ids)
+    this.setState(prevState => {
+      const removed = prevState.rows.filter(row => gone.has(row.id)).length
+      if (removed === 0) return null
+      return {
+        rows: prevState.rows.filter(row => !gone.has(row.id)),
+        count: Math.max(0, prevState.count - removed),
+      }
+    })
   }
 
   handleScroll(event) {
@@ -462,10 +536,14 @@ class RotationReviewTool extends React.Component {
       return { rowBusy, submitError: null }
     })
 
-    axiosInstance.patch(store.get('api_url') + '/rotation_review/bulk_action/', { confirm, dismiss_ids })
-      .then(response => {
-        const { confirmed, dismissed, rejected } = response.data
+    reviewRotations(confirm, dismiss_ids)
+      .then(reply => {
+        const { confirmed, dismissed, rejected } = reply
         const rejectedIds = new Set((rejected || []).map(r => r.id))
+        if (reply.undo_token && this.props.onRecordUndo) {
+          const committed = rowsToSubmit.filter(row => !rejectedIds.has(row.id))
+          this.props.onRecordUndo(rotationUndoRecord(committed, tileState, reply))
+        }
         const rowRejectReason = { ...this.state.rowRejectReason }
         ;(rejected || []).forEach(r => { rowRejectReason[r.id] = r.reason })
 
@@ -722,7 +800,7 @@ class RotationReviewTool extends React.Component {
           then hit "Confirm row" to commit that row and everything above it, same as
           confirming a row of unlabeled faces. Double-click a preview to view it larger -
           Left/Right (or A/D) rotate further there too, same as hovering a tile.
-          There's no undo once committed.
+          Undo (or Ctrl+Z) takes a commit back.
         </p>
 
         <div className='rotationReviewHeadline'>

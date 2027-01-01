@@ -22,6 +22,7 @@ import { isAuthFailure, takeLastBounceDiagnostic } from './authRedirect';
 import { withRetry } from './apiRetry';
 import {
   restoreFaceState, faceRequestsInFlight, whenFaceRequestsSettle, mergePeople, undoMergePeople, fetchMergePreview,
+  restoreRotations,
 } from './faceActions';
 import { DELTA_FIELDS, negateDeltas } from './countDeltas';
 import {
@@ -751,6 +752,9 @@ class PicasaScreen extends React.Component{
     // out of view the same way runBulkOperation/setHidden already do for
     // a live (non-undo) action.
     this.galleryRef = React.createRef()
+    // The Rotation Review tool, while it's open (Tools tab): an undo or redo
+    // of one of its commits puts the tiles back or takes them out there.
+    this.rotationReviewRef = React.createRef()
 
     this.setPossMediaFilter = this.setPossMediaFilter.bind(this)
     this.toggleShowIgnoreReview = this.toggleShowIgnoreReview.bind(this)
@@ -1801,6 +1805,52 @@ class PicasaScreen extends React.Component{
       })
   }
 
+  // Undo/redo of a Rotation Review commit (stepUndoHistory hands these
+  // over): the record's token goes to /rotation_review/restore/, which puts
+  // each image back as the commit found it (undo) or left it (redo), unless
+  // it's been changed since. If the tool is open, the tiles come back at the
+  // top of its grid as they were staged (undo) or leave it again (redo); if
+  // not, it fetches them when it next opens. The faces of a photo whose
+  // correction this takes back are moved by the server in the background.
+  stepRotationHistory(record, reverse){
+    const verb = reverse ? 'undo' : 'redo'
+    this.setState({ undoBusy: true, undoError: '', undoNotice: '' })
+    return restoreRotations(record.undoTokens[0], verb)
+      .then(reply => {
+        const applied = new Set((reply && reply.applied) || [])
+        const skipped = (reply && reply.skipped) || []
+        this._historyVersion = (this._historyVersion || 0) + 1
+        this.setState(prevState => {
+          const at = prevState.undoStack.findIndex(r => r.id === record.id)
+          if (at === -1) return { undoBusy: false }
+          return { undoPointer: reverse ? at - 1 : at, undoBusy: false }
+        })
+        const tool = this.rotationReviewRef.current
+        if (tool){
+          if (reverse) tool.restoreCommittedRows(record.context.rows.filter(row => applied.has(row.id)), record.context.tileState)
+          else tool.removeCommittedRows([...applied])
+        }
+        if (skipped.length){
+          const n = record.imageCount
+          this.setState({
+            undoNotice: applied.size === 0
+              ? `Nothing to ${verb}: ${n === 1 ? 'the image has' : `all ${n} images have`} changed since "${record.label}".`
+              : `${skipped.length} of ${plural(n, 'image')} had changed since "${record.label}", so ${skipped.length === 1 ? 'it was' : 'they were'} left as ${skipped.length === 1 ? 'it is' : 'they are'}.`,
+          })
+        }
+      })
+      .catch(error => {
+        console.log(`Error ${reverse ? 'undoing' : 'redoing'} rotation review`, record, error)
+        const reason = error?.response?.data?.error
+        this.setState({
+          undoBusy: false,
+          undoError: reason
+            ? `Couldn't ${verb} "${record.label}": ${reason}`
+            : `Couldn't ${verb} "${record.label}" - nothing was changed. Please try again.`,
+        })
+      })
+  }
+
   // Records one undoable action. Called from gallery.jsx's runBulkOperation
   // (every bulk action) and mutableSelect.jsx's assignPerson
   // (send-to-other-person), each of which already builds a single
@@ -1950,13 +2000,16 @@ class PicasaScreen extends React.Component{
     const record = undoStack[index]
     const verb = reverse ? 'undo' : 'redo'
 
-    // A merge's record holds a count, not face ids.
-    const faceCount = record.faceCount ?? record.faceIds.length
-    if (faceCount > BULK_CONFIRM_THRESHOLD){
-      const ok = window.confirm(`${reverse ? 'Undo' : 'Redo'} "${record.label}"? This affects ${faceCount.toLocaleString('en-US')} faces.`)
+    // A merge's record holds a count, not face ids; a rotation review
+    // commit's holds images.
+    const isRotation = record.kind === 'rotation'
+    const affected = isRotation ? record.imageCount : (record.faceCount ?? record.faceIds.length)
+    if (affected > BULK_CONFIRM_THRESHOLD){
+      const ok = window.confirm(`${reverse ? 'Undo' : 'Redo'} "${record.label}"? This affects ${plural(affected, isRotation ? 'image' : 'face')}.`)
       if (!ok) return
     }
     if (record.kind === 'merge') return this.stepMergeHistory(record, index, reverse)
+    if (isRotation) return this.stepRotationHistory(record, reverse)
 
     const deltas = reverse ? negateDeltas(record.forwardDeltas) : record.forwardDeltas
     this.setState({ undoBusy: true, undoError: '', undoNotice: '' })
@@ -2409,6 +2462,8 @@ class PicasaScreen extends React.Component{
           serverStatsError={this.state.serverStatsError}
           onRetryServerStats={() => this.fetchServerStats(true)}
           onRefreshServerStats={() => this.fetchServerStats(false)}
+          rotationReviewRef={this.rotationReviewRef}
+          onRecordUndo={this.pushUndoable}
         />
       )
     }

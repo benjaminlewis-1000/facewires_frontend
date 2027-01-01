@@ -135,3 +135,20 @@ export function createPersonFromFace(faceId, personName) {
   const url = store.get('api_url') + '/faces/' + faceId + '/face_to_new_person/';
   return enqueue(() => axiosInstance.put(url, { person_name: personName }, { 'axios-retry': { retries: 0 } }));
 }
+
+// Rotation Review's commit: confirm: [{id, direction}], dismissIds: [id].
+// Resolves to { confirmed, dismissed, rejected: [{id, reason}], undo_token }.
+// In the same queue as the face changes, so Ctrl+Z pressed while a commit is
+// on its way waits for it (picasaScreen.jsx's stepUndoHistory), and an undo
+// always reaches the server after the commit it undoes.
+export function reviewRotations(confirm, dismissIds) {
+  return queuedPatch('/rotation_review/bulk_action/', { confirm, dismiss_ids: dismissIds });
+}
+
+// Undo or redo a Rotation Review commit, given its undo_token. Resolves to
+// { direction, applied: [image ids], skipped: [{id, reason}] }; an image
+// changed since the commit is skipped and left as it is. The server moves
+// the faces of an image whose correction this changes, in the background.
+export function restoreRotations(undoToken, direction) {
+  return queuedPatch('/rotation_review/restore/', { undo_token: undoToken, direction });
+}

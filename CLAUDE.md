@@ -176,8 +176,11 @@ an `undo_token` (none means no face changed).
   that redo if someone else has taken the name meanwhile.
 - **Merges are on the same stack** (since 2026-12-29): a record of `kind: 'merge'` holds counts
   (`faceCount`), not face ids, and goes through `stepMergeHistory` - see "Merge into…" below.
+- **So are Rotation Review commits** (since 2026-12-31): `kind: 'rotation'`, holding
+  `imageCount` and the committed rows plus how each tile was staged; goes through
+  `stepRotationHistory` - see "Rotation Review" below.
 - Toolbar buttons + Ctrl+Z/Ctrl+Y live in `tabular_menu.jsx`/`picasaScreen.jsx`; undoing/redoing
-  more than `BULK_CONFIRM_THRESHOLD` (10) faces asks for confirmation first.
+  more than `BULK_CONFIRM_THRESHOLD` (10) faces (or images) asks for confirmation first.
 
 **Known stale/inconsistent spots** (don't "fix" silently without confirming — some may be work in
 progress): `README.md` is unmodified Create React App boilerplate and doesn't reflect the Vite/Docker
@@ -1265,9 +1268,25 @@ its behavior, don't assume this file's history describes what's live.
     its reason inline so it can be retried; everything else is removed from
     the grid instantly on success - no refetch, no re-render of that tile's
     preview image needed, since the row action already told us the outcome.
-  - **No undo** - matches the contract exactly (no undo endpoint exists); the
-    tool's own note above the grid says committing is final rather than
-    implying otherwise.
+  - **Undo/redo (2026-12-31).** A commit (Confirm row, or a tile's ✓) goes
+    through `faceActions.js`'s `reviewRotations` - the one-at-a-time face
+    request queue, with a `request_id` - and its reply's `undo_token` becomes
+    one entry on the app's Undo/Redo history (`rotationUndoRecord`: the
+    committed rows, minus any the server rejected, and each tile's staged
+    state). `picasaScreen.jsx`'s `stepRotationHistory` sends the token to
+    `PATCH /api/rotation_review/restore/` (`restoreRotations`). The server
+    restores an image only if it's still as the commit left it (undo) or found
+    it (redo), like face undo; skipped images get a notice. If the tool is
+    open (`PicasaScreen.rotationReviewRef`, passed through `ToolsScreen`),
+    undo puts the restored tiles back at the top of the grid, staged as they
+    were (`restoreCommittedRows`; `fetchMore` won't double one a later page
+    brings round again), and redo takes them out (`removeCommittedRows`). If
+    it's closed, it fetches them when it next opens. Undoing a confirm whose
+    correction already ran moves that photo's faces back (boxes, landmarks,
+    thumbnails) in the background within seconds, the same job as a confirm,
+    in reverse (django_picasa_dev's `ImageFile.rotation_applied_degrees`).
+    Tests: `rotationUndo.test.jsx`; backend `api/tests/test_rotation_undo.py`
+    and `face_manager/tests/test_rotation_undo.py`.
   - Face-box data (position/thumbnail) for a just-confirmed image catches up
     slightly after via a backend job, usually within seconds - deliberately
     not polled for here, per the contract's own guidance that a brief

@@ -130,7 +130,7 @@ class ToolsScreen extends React.Component {
           ) : this.state.selectedToolId === 'classification-settings' ? (
             <ClassificationSettingsTool />
           ) : this.state.selectedToolId === 'rotation-review' ? (
-            <RotationReviewTool />
+            <RotationReviewTool ref={this.props.rotationReviewRef} onRecordUndo={this.props.onRecordUndo} />
           ) : this.state.selectedToolId === 'media-timeline' ? (
             <MediaTimelineTool />
           ) : this.state.selectedToolId === 'server-stats' ? (
