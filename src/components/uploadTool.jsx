@@ -59,6 +59,10 @@ class UploadTool extends React.Component {
 
   renderJob(job) {
     const { onRetryUpload, onDismissUpload, onRemoveQueuedUpload } = this.props;
+    // The server's reply says what happened to each file. One without a
+    // file list (a proxy page, a changed reply) used to throw here and blank
+    // the whole app (AUDIT.md L19).
+    const files = Array.isArray(job.results?.files) ? job.results.files : null;
     return (
       <div key={job.id} className="uploadJobRow">
         <div className="uploadJobHeader">
@@ -95,15 +99,21 @@ class UploadTool extends React.Component {
 
         {job.status === 'completed' && (
           <div className="uploadJobResults">
-            {job.results.files.map((f, i) => (
-              <div key={i} className={`uploadResultEntry uploadResult-${f.status}`}>
-                <span className="uploadResultFilename">{f.filename}</span>
+            {files === null && (
+              <p className="uploadCompleteNote">
+                The upload finished, but the server's reply didn't say what happened to each
+                file. Check the library after the next ingestion scan.
+              </p>
+            )}
+            {(files || []).map((f, i) => (
+              <div key={i} className={`uploadResultEntry uploadResult-${f?.status}`}>
+                <span className="uploadResultFilename">{f?.filename}</span>
                 <span className="uploadResultStatus">
-                  {f.status === 'accepted' ? '✓ Uploaded' : f.status === 'skipped' ? `Skipped${f.reason ? ` — ${f.reason}` : ''}` : `Rejected — ${f.reason || 'unknown reason'}`}
+                  {f?.status === 'accepted' ? '✓ Uploaded' : f?.status === 'skipped' ? `Skipped${f.reason ? ` — ${f.reason}` : ''}` : `Rejected — ${f?.reason || 'unknown reason'}`}
                 </span>
               </div>
             ))}
-            {job.results.files.some(f => f.status === 'accepted') && (
+            {(files || []).some(f => f?.status === 'accepted') && (
               <p className="uploadCompleteNote">Uploaded — it'll appear in your library shortly (the ingestion scan isn't instant).</p>
             )}
             <button onClick={() => onDismissUpload(job.id)}>Dismiss</button>

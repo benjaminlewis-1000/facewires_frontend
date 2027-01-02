@@ -2385,7 +2385,9 @@ class PicasaScreen extends React.Component{
     try {
       const initResp = await initPickerSession(albumId)
       const sessionId = initResp.data.session_id
-      window.open(initResp.data.picker_uri, '_blank')
+      // noopener: the picker tab gets no handle back to this one (AUDIT.md
+      // S7). Nothing here needs it - the sync polls our own backend.
+      window.open(initResp.data.picker_uri, '_blank', 'noopener')
       this.updatePhotoSyncSession(albumId, { status: 'polling', sessionId },
         () => this._pollPhotoSync(albumId, sessionId))
     } catch (error) {

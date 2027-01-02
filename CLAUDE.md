@@ -87,6 +87,9 @@ changing URLs/environment logic, or consolidate them if doing a larger refactor.
     the frontend's type-ahead over the same gazetteer. Both `run_geocoding_backfill()` (only ever processes
     previously-uncached coordinates) and this feature were written/deployed together — a manual correction
     here is permanent, not at risk of being silently overwritten by the next scheduled backfill run.
+    "X of Y validated" is counted from the rows on screen, the way the server counts it, so it moves with
+    each action; and a correction that gives a row the same (locality, country, metro) as another row merges
+    the two, as the server now groups them (`applyGroupChange`; 2027-01-02, AUDIT.md L8/L17).
 
 `PicasaScreen` fetches the full people list (`/person_list/`) and folder list (`/folder_list/`) on mount,
 paginating through DRF-style `{results, next, count}` responses via `compile_api_list` +
@@ -1231,17 +1234,23 @@ its behavior, don't assume this file's history describes what's live.
     `fetchMore` triggers on scroll-near-bottom (`handleScroll`, <400px from
     the end) and appends a page rather than replacing the list - same
     streamed-paging shape `ImageScreen` already uses for large face
-    galleries. The subtlety: the next fetch's `offset` is
-    `this.state.rows.length`, NOT a separately-tracked "total ever fetched"
-    counter. `rows` only ever shrinks via a successful confirm/dismiss, which
-    also removes that image from the backend's live `FLAGGED` list
-    immediately - so from this session's own point of view, the backend's
-    current list always has exactly `rows.length` already-seen images ahead
-    of whatever comes next, regardless of how many of those we've since
-    resolved. A naive running fetch-count would drift (skip images) the
-    moment any row action resolves something before the next page loads -
-    worked through by hand with a concrete example before writing it this
-    way, not assumed.
+    galleries. Pages follow the backend's opaque `next_after` cursor over a
+    per-session shuffled order (`seed`), not an offset (since 2026-12-17; an
+    offset replayed or skipped images as the audit flagged new ones
+    mid-session). When the cursor runs out, the grid is empty and the server
+    still counts flagged images (ones flagged after the session started can
+    sort before the cursor), it fetches again from the top; with nothing
+    left it says "Nothing left to review." (2027-01-02, AUDIT.md L9 - it used
+    to show "Loading more..." forever). Never from the top while tiles are
+    on screen, which would repeat them.
+  - **Tiles redraw one at a time (2027-01-02, AUDIT.md E7).** Each tile is a
+    `RotationReviewTile` PureComponent whose props are its row, its own
+    `tileState` entry and flags, and the tool's bound handlers, so a turn or
+    a commit redraws that tile alone. The hovered tile (what Left/Right/A/D
+    act on) is an instance field, not state, and its orange outline is CSS
+    `:hover`, so moving the mouse re-renders nothing. It used to re-render
+    the whole grid on every hover. Keep any new tile prop stable (a bound
+    method, not an inline arrow), or every tile redraws again.
   - **Per-tile state is staged locally, committed by a separate row action** -
     the same "local-only toggle, committed by one separate action" shape as
     `gallery.jsx`'s `clusterSelected`/`verifyExpandedCluster`, extended to

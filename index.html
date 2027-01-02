@@ -3,7 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <link rel="icon" href="/favicon.ico" />
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/semantic-ui/dist/semantic.min.css" />
+    <!-- Pinned to an exact version with an integrity hash (AUDIT.md S4), so the
+         CDN can't serve a different file. 2.5.0 is what the unpinned URL gave
+         (byte-identical, checked 2027-01-02). If the hash doesn't match, the
+         browser drops the stylesheet, so change the version and the hash
+         together: curl the file and run
+         `openssl dgst -sha384 -binary semantic.min.css | openssl base64 -A`. -->
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/semantic-ui@2.5.0/dist/semantic.min.css"
+      integrity="sha384-MC/DuDYHQs0NorkJdvxXwZeSFDEhHVVrH/XQ/7JQAKKDazcvpRQ7feYib4xf32ZT"
+      crossorigin="anonymous"
+    />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#000000" />
     <meta

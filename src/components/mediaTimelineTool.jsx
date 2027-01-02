@@ -69,6 +69,10 @@ const GRANULARITIES = [
   { id: 'year', label: 'Year' },
 ];
 const CHART_HEIGHT = 260;
+// The backend refuses more (api/media_timeline_views.py MAX_PERIODS).
+const MAX_PERIODS = 520;
+// "Last N" fetches once typing stops, not on every keystroke (AUDIT.md L6).
+const PERIODS_DEBOUNCE_MS = 400;
 
 // Client-side cache for the person list, on top of the backend's own
 // short-TTL cache - avoids even the network round trip every time this
@@ -92,14 +96,26 @@ class MediaTimelineTool extends React.Component {
       showDropdown: false,
       granularity: 'month',
       nPeriods: 12,
+      // What the "Last N" box shows while typing, which can be blank or
+      // not yet a number; nPeriods is what's been committed.
+      nPeriodsText: '12',
       buckets: [],
       series: [],
+      // The granularity `buckets` were fetched at. The labels use this,
+      // not `granularity`, which changes as soon as a button is clicked,
+      // while the old chart is still showing (week labels on month buckets
+      // read "NaN/NaN").
+      chartGranularity: 'month',
       chartLoading: false,
       chartError: null,
       hover: null, // {x, y, personName, bucketLabel, count, color}
     };
     this._applied = false;
     this.saveTimer = null;
+    this.periodsTimer = null;
+    // Bumped by every counts request; a reply that isn't the latest is
+    // dropped, so a slow earlier reply can't replace a newer chart.
+    this._countsGeneration = 0;
     this.handleAddPerson = this.handleAddPerson.bind(this);
   }
 
@@ -110,6 +126,8 @@ class MediaTimelineTool extends React.Component {
 
   componentWillUnmount() {
     if (this.saveTimer) clearTimeout(this.saveTimer);
+    if (this.periodsTimer) clearTimeout(this.periodsTimer);
+    this._countsGeneration++;
   }
 
   // allPeople is already sorted earliest-valid-date-first (see
@@ -159,10 +177,12 @@ class MediaTimelineTool extends React.Component {
     if (!saved) return;
     const validIds = new Set(this.state.allPeople.map(p => p.id));
     const selectedIds = (saved.person_ids || []).filter(id => validIds.has(id));
+    const nPeriods = (saved.nPeriods && saved.nPeriods > 0) ? Math.min(saved.nPeriods, MAX_PERIODS) : 12;
     this.setState({
       selectedIds,
       granularity: GRANULARITIES.some(g => g.id === saved.granularity) ? saved.granularity : 'month',
-      nPeriods: (saved.nPeriods && saved.nPeriods > 0) ? saved.nPeriods : 12,
+      nPeriods,
+      nPeriodsText: String(nPeriods),
     }, () => this.fetchCounts());
   }
 
@@ -179,17 +199,27 @@ class MediaTimelineTool extends React.Component {
   }
 
   fetchCounts() {
+    const generation = ++this._countsGeneration;
     if (this.state.selectedIds.length === 0) {
-      this.setState({ buckets: [], series: [], chartError: null });
+      this.setState({ buckets: [], series: [], chartError: null, chartLoading: false });
       return;
     }
     this.setState({ chartLoading: true, chartError: null });
     const personIds = this.state.selectedIds.join(',');
+    const { granularity, nPeriods } = this.state;
     withRetry(() => axiosInstance.get(
-      store.get('api_url') + `/media_timeline/counts/?person_ids=${personIds}&granularity=${this.state.granularity}&n_periods=${this.state.nPeriods}`
+      store.get('api_url') + `/media_timeline/counts/?person_ids=${personIds}&granularity=${granularity}&n_periods=${nPeriods}`
     ))
-      .then(resp => this.setState({ buckets: resp.data.buckets, series: resp.data.series, chartLoading: false }))
-      .catch(() => this.setState({ chartError: 'Could not load counts - please retry.', chartLoading: false }));
+      .then(resp => {
+        if (generation !== this._countsGeneration) return;
+        this.setState({
+          buckets: resp.data.buckets, series: resp.data.series, chartGranularity: granularity, chartLoading: false,
+        });
+      })
+      .catch(() => {
+        if (generation !== this._countsGeneration) return;
+        this.setState({ chartError: 'Could not load counts - please retry.', chartLoading: false });
+      });
   }
 
   handleAddPerson(person) {
@@ -222,6 +252,27 @@ class MediaTimelineTool extends React.Component {
       this.fetchCounts();
       this.persistSelection();
     });
+  }
+
+  handlePeriodsInput(text) {
+    this.setState({ nPeriodsText: text });
+    if (this.periodsTimer) clearTimeout(this.periodsTimer);
+    this.periodsTimer = setTimeout(() => this.commitPeriods(), PERIODS_DEBOUNCE_MS);
+  }
+
+  // Applies what's typed in "Last N", once typing stops or the box loses
+  // focus. Blank or not a number: nothing changes (on blur the box goes
+  // back to the current value). Over the backend's cap: the cap.
+  commitPeriods({ onBlur = false } = {}) {
+    if (this.periodsTimer) { clearTimeout(this.periodsTimer); this.periodsTimer = null; }
+    const typed = parseInt(this.state.nPeriodsText, 10);
+    if (isNaN(typed) || typed <= 0) {
+      if (onBlur) this.setState({ nPeriodsText: String(this.state.nPeriods) });
+      return;
+    }
+    const n = Math.min(typed, MAX_PERIODS);
+    if (String(n) !== this.state.nPeriodsText) this.setState({ nPeriodsText: String(n) });
+    if (n !== this.state.nPeriods) this.setNPeriods(n);
   }
 
   renderPicker() {
@@ -292,12 +343,11 @@ class MediaTimelineTool extends React.Component {
             type='number'
             className='mtPeriodsInput'
             min={1}
-            max={520}
-            value={this.state.nPeriods}
-            onChange={(e) => {
-              const n = parseInt(e.target.value, 10);
-              if (!isNaN(n) && n > 0) this.setNPeriods(n);
-            }}
+            max={MAX_PERIODS}
+            value={this.state.nPeriodsText}
+            onChange={(e) => this.handlePeriodsInput(e.target.value)}
+            onBlur={() => this.commitPeriods({ onBlur: true })}
+            onKeyDown={(e) => { if (e.key === 'Enter') this.commitPeriods({ onBlur: true }); }}
           />
           {this.state.granularity === 'week' ? 'weeks' : this.state.granularity === 'year' ? 'years' : 'months'}
         </label>
@@ -306,7 +356,7 @@ class MediaTimelineTool extends React.Component {
   }
 
   renderChart() {
-    const { buckets, series, granularity, chartLoading, chartError, selectedIds } = this.state;
+    const { buckets, series, chartGranularity: granularity, chartLoading, chartError, selectedIds } = this.state;
     const selected = this.getSelected();
 
     if (selectedIds.length === 0) {

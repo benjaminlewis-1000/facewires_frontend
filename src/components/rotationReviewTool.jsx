@@ -154,6 +154,93 @@ export function rotationUndoRecord(rows, tileState, reply) {
   }
 }
 
+// One tile of the grid. A PureComponent, so a change to one tile (a turn, a
+// dismiss, busy, a rejection) redraws that tile alone, not every tile
+// loaded (AUDIT.md E7). Its props are the row, that row's own tileState
+// entry and flags, and the tool's bound handlers, which never change; a
+// setState elsewhere leaves all of them the same.
+export class RotationReviewTile extends React.PureComponent {
+  render() {
+    const { row, tile: t, busy, rejectReason, onCycle, onToggleDismissed, onConfirm, onOpen, onHover, onUnhover } = this.props
+    const direction = currentDirection(row, t.visualDeg)
+    const adjustmentDeg = t.dismissed ? 0 : t.visualDeg
+    // Highlight when a ROTATION is currently selected (deviating from the
+    // default original-orientation presumption) - this is the minority
+    // "needs action" case worth drawing the eye to now, unlike before this
+    // reversal when 'none' was the deliberate, worth-calling-out choice.
+    const isCorrectionSelected = !t.dismissed && direction !== 'none'
+
+    return (
+      <div
+        className={'rotationReviewTile' + (t.dismissed ? ' rotationReviewTileDismissed' : '') + (busy ? ' rotationReviewTileBusy' : '') + (isCorrectionSelected ? ' rotationReviewTileFlagged' : '')}
+        onMouseEnter={() => onHover(row.id)}
+        onMouseLeave={() => onUnhover(row.id)}
+      >
+        <div
+          className='rotationReviewPreviewWrap'
+          onDoubleClick={() => onOpen(row.id)}
+          title='Double-click to view larger'
+        >
+          <img
+            className='rotationReviewPreviewImg'
+            src={`${row.preview_url}&height=300`}
+            alt={row.filename}
+            style={adjustmentDeg ? { transform: `rotate(${adjustmentDeg}deg)` } : undefined}
+          />
+        </div>
+
+        <div className='rotationReviewChipRow'>
+          {/* handleCycleDirection's `forward` argument walks the order
+              array (cw -> 180 -> ccw -> none), which is NOT the same as
+              "visually clockwise" - confirmed against real images that
+              forward=true is what actually looks counter-clockwise on
+              screen, so the two buttons below intentionally pass the
+              opposite of what their icon/label would suggest. */}
+          <button
+            className='rotationReviewRotateBtn'
+            disabled={t.dismissed || busy}
+            title='Rotate further counter-clockwise (Left/A while hovering this tile)'
+            onClick={() => onCycle(row.id, true)}
+          >&#8634;</button>
+          <span className={'rotationReviewChip' + (isCorrectionSelected ? ' rotationReviewChipFlagged' : '')}>
+            {t.dismissed ? 'Not rotated' : directionLabel(direction)}
+          </span>
+          <button
+            className='rotationReviewRotateBtn'
+            disabled={t.dismissed || busy}
+            title='Rotate further clockwise (Right/D while hovering this tile)'
+            onClick={() => onCycle(row.id, false)}
+          >&#8635;</button>
+        </div>
+
+        <div className='rotationReviewTileFooter'>
+          <span className='rotationReviewMeta' title={row.filename}>{row.face_count} face{row.face_count === 1 ? '' : 's'}</span>
+          <div className='rotationReviewTileActions'>
+            <button
+              className='rotationReviewConfirmSingle'
+              disabled={busy}
+              title='Confirm just this image now'
+              onClick={() => onConfirm(row)}
+            >
+              ✓
+            </button>
+            <button
+              className='rotationReviewDismissToggle'
+              disabled={busy}
+              title={t.dismissed ? 'Undo - this is rotated after all' : "Not rotated - don't touch this image"}
+              onClick={() => onToggleDismissed(row.id)}
+            >
+              {t.dismissed ? '↺' : '✕'}
+            </button>
+          </div>
+        </div>
+
+        {rejectReason && <div className='rotationReviewRowError'>Rejected: {rejectReason}</div>}
+      </div>
+    )
+  }
+}
+
 class RotationReviewTool extends React.Component {
   constructor(props) {
     super(props)
@@ -180,13 +267,6 @@ class RotationReviewTool extends React.Component {
       columnCount: DEFAULT_COLUMN_COUNT,
       rowBusy: {},
       submitError: null,
-      // The tile the mouse is currently over - lets Left/Right (or A/D)
-      // rotate it without needing to land a click on the small arrow
-      // buttons themselves (2026-11-20, per explicit user request: the
-      // buttons are hard to hit precisely). Cleared on mouse-leave so a
-      // keypress with the cursor over empty space between tiles is a
-      // no-op rather than acting on whatever was last hovered.
-      hoveredTileId: null,
       // Id of the tile whose large-preview modal is currently open, or
       // null - double-click opens it (see openRotationModal), replacing
       // the old "jump to the proposed correction" preview, which per the
@@ -199,6 +279,16 @@ class RotationReviewTool extends React.Component {
       // needed.
       modalOpenForId: null,
     }
+    // The tile the mouse is currently over - lets Left/Right (or A/D)
+    // rotate it without needing to land a click on the small arrow
+    // buttons themselves (2026-11-20, per explicit user request: the
+    // buttons are hard to hit precisely). Cleared on mouse-leave so a
+    // keypress with the cursor over empty space between tiles is a
+    // no-op rather than acting on whatever was last hovered. Kept off
+    // state, since nothing draws from it (the orange outline is CSS
+    // :hover): as state, every mouse move across the grid re-rendered
+    // every tile (AUDIT.md E7).
+    this.hoveredTileId = null
     this.gridWrapperRef = React.createRef()
     // One shuffle seed per mount, sent on every fetch (initial and more) so
     // the backend's per-id shuffle key stays fixed for the whole session -
@@ -222,6 +312,16 @@ class RotationReviewTool extends React.Component {
     this.handleResize = this.handleResize.bind(this)
     this.handleScroll = this.handleScroll.bind(this)
     this.handleKeyDown = this.handleKeyDown.bind(this)
+    this.handleTileHover = this.handleTileHover.bind(this)
+    this.handleTileUnhover = this.handleTileUnhover.bind(this)
+  }
+
+  handleTileHover(id) {
+    this.hoveredTileId = id
+  }
+
+  handleTileUnhover(id) {
+    if (this.hoveredTileId === id) this.hoveredTileId = null
   }
 
   componentDidMount() {
@@ -261,7 +361,7 @@ class RotationReviewTool extends React.Component {
       return
     }
     if (event.ctrlKey || event.metaKey || event.altKey) return
-    const id = this.state.modalOpenForId != null ? this.state.modalOpenForId : this.state.hoveredTileId
+    const id = this.state.modalOpenForId != null ? this.state.modalOpenForId : this.hoveredTileId
     if (id == null) return
     const t = this.state.tileState[id]
     if (!t || t.dismissed || this.state.rowBusy[id]) return
@@ -286,11 +386,18 @@ class RotationReviewTool extends React.Component {
   // watching the same element across re-renders as long as it isn't
   // unmounted. This is the actual fix for columnCount being stuck at
   // DEFAULT_COLUMN_COUNT regardless of real screen width (2026-11-18).
+  //
+  // The wrapper is a new element if it ever unmounts and comes back (the
+  // queue emptied and an undo brought tiles back, or Retry after a failed
+  // load), so this watches whichever element is there now, and lets go of
+  // the old one.
   maybeObserveGrid() {
-    if (this._observingGrid || !this.gridWrapperRef.current) return
-    this._observingGrid = true
+    const grid = this.gridWrapperRef.current
+    if (!grid || grid === this._observedGrid) return
+    if (this._observedGrid) this.resizeObserver.unobserve(this._observedGrid)
+    this._observedGrid = grid
     this.readSizeVars()
-    this.resizeObserver.observe(this.gridWrapperRef.current)
+    this.resizeObserver.observe(grid)
   }
 
   // Scales the fetch/buffer size to the CURRENT columnCount - see
@@ -331,10 +438,17 @@ class RotationReviewTool extends React.Component {
       // before any real width was known) - top up immediately rather than
       // leaving the reviewer with only 1-2 rows until they confirm enough
       // to trigger fetchMore some other way.
-      if (!this.state.loadingMore && this.state.rows.length < this.pageSize() && this.state.nextAfter != null) {
-        this.fetchMore()
-      }
+      if (this.shouldTopUp()) this.fetchMore()
     })
+  }
+
+  // Whether fewer than a page of tiles is loaded and there may be more to
+  // fetch: the cursor has more, or it has run out but the grid is empty and
+  // the server still counts flagged images (see fetchMore's "from the top").
+  shouldTopUp() {
+    const { loadingMore, rows, nextAfter, count } = this.state
+    if (loadingMore || rows.length >= this.pageSize()) return false
+    return nextAfter != null || (rows.length === 0 && count > 0)
   }
 
   fetchInitial() {
@@ -372,11 +486,22 @@ class RotationReviewTool extends React.Component {
   // in the background - that mismatch was the actual cause of the reported
   // duplicate-image bug. Nothing here recomputes or guesses the cursor;
   // it's just echoed back verbatim.
+  //
+  // From the top (no cursor) once the cursor has run out, the grid is
+  // empty and the server still counts flagged images (AUDIT.md L9): the
+  // audit keeps flagging, and an image flagged mid-session can sort before
+  // the cursor, where this pass never reaches it. With nothing on screen,
+  // everything still flagged is new to this session. It used to show
+  // "Loading more..." forever instead. Only ever when the grid is empty,
+  // so it can't repeat tiles still on screen, and it doesn't loop: the
+  // reply's count is the server's own, and nothing refetches on a reply.
   fetchMore() {
-    if (this.state.loadingMore || this.state.nextAfter == null) return
-    this.setState({ loadingMore: true, loadMoreError: null })
+    if (this.state.loadingMore) return
     const after = this.state.nextAfter
-    axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&seed=${this.shuffleSeed}&after=${encodeURIComponent(after)}`)
+    if (after == null && !(this.state.rows.length === 0 && this.state.count > 0)) return
+    this.setState({ loadingMore: true, loadMoreError: null })
+    const cursor = after == null ? '' : `&after=${encodeURIComponent(after)}`
+    axiosInstance.get(store.get('api_url') + `/rotation_review/?limit=${this.pageSize()}&seed=${this.shuffleSeed}${cursor}`)
       .then(response => {
         this.setState(prevState => {
           // A row an undo already put back (restoreCommittedRows) can come
@@ -568,9 +693,7 @@ class RotationReviewTool extends React.Component {
           // Top back up to a full page here too, same fetchMore call
           // handleScroll already uses - so there's always something loaded
           // to review as long as the queue itself isn't actually empty.
-          if (!this.state.loadingMore && this.state.rows.length < this.pageSize() && this.state.rows.length < this.state.count) {
-            this.fetchMore()
-          }
+          if (this.shouldTopUp()) this.fetchMore()
         })
 
         if (scrollTopOnSuccess && this.gridWrapperRef.current) this.gridWrapperRef.current.scrollTop = 0
@@ -605,90 +728,6 @@ class RotationReviewTool extends React.Component {
     this.submitRows([row])
   }
 
-  renderTile(row) {
-    const t = this.state.tileState[row.id]
-    const busy = !!this.state.rowBusy[row.id]
-    const rejectReason = this.state.rowRejectReason[row.id]
-    const direction = currentDirection(row, t.visualDeg)
-    const adjustmentDeg = t.dismissed ? 0 : t.visualDeg
-    // Highlight when a ROTATION is currently selected (deviating from the
-    // default original-orientation presumption) - this is the minority
-    // "needs action" case worth drawing the eye to now, unlike before this
-    // reversal when 'none' was the deliberate, worth-calling-out choice.
-    const isCorrectionSelected = !t.dismissed && direction !== 'none'
-    const isHovered = this.state.hoveredTileId === row.id
-
-    return (
-      <div
-        className={'rotationReviewTile' + (t.dismissed ? ' rotationReviewTileDismissed' : '') + (busy ? ' rotationReviewTileBusy' : '') + (isCorrectionSelected ? ' rotationReviewTileFlagged' : '') + (isHovered ? ' rotationReviewTileHovered' : '')}
-        key={row.id}
-        onMouseEnter={() => this.setState({ hoveredTileId: row.id })}
-        onMouseLeave={() => this.setState(prev => prev.hoveredTileId === row.id ? { hoveredTileId: null } : null)}
-      >
-        <div
-          className='rotationReviewPreviewWrap'
-          onDoubleClick={() => this.openRotationModal(row.id)}
-          title='Double-click to view larger'
-        >
-          <img
-            className='rotationReviewPreviewImg'
-            src={`${row.preview_url}&height=300`}
-            alt={row.filename}
-            style={adjustmentDeg ? { transform: `rotate(${adjustmentDeg}deg)` } : undefined}
-          />
-        </div>
-
-        <div className='rotationReviewChipRow'>
-          {/* handleCycleDirection's `forward` argument walks the order
-              array (cw -> 180 -> ccw -> none), which is NOT the same as
-              "visually clockwise" - confirmed against real images that
-              forward=true is what actually looks counter-clockwise on
-              screen, so the two buttons below intentionally pass the
-              opposite of what their icon/label would suggest. */}
-          <button
-            className='rotationReviewRotateBtn'
-            disabled={t.dismissed || busy}
-            title='Rotate further counter-clockwise (Left/A while hovering this tile)'
-            onClick={() => this.handleCycleDirection(row.id, true)}
-          >&#8634;</button>
-          <span className={'rotationReviewChip' + (isCorrectionSelected ? ' rotationReviewChipFlagged' : '')}>
-            {t.dismissed ? 'Not rotated' : directionLabel(direction)}
-          </span>
-          <button
-            className='rotationReviewRotateBtn'
-            disabled={t.dismissed || busy}
-            title='Rotate further clockwise (Right/D while hovering this tile)'
-            onClick={() => this.handleCycleDirection(row.id, false)}
-          >&#8635;</button>
-        </div>
-
-        <div className='rotationReviewTileFooter'>
-          <span className='rotationReviewMeta' title={row.filename}>{row.face_count} face{row.face_count === 1 ? '' : 's'}</span>
-          <div className='rotationReviewTileActions'>
-            <button
-              className='rotationReviewConfirmSingle'
-              disabled={busy}
-              title='Confirm just this image now'
-              onClick={() => this.handleConfirmSingle(row)}
-            >
-              ✓
-            </button>
-            <button
-              className='rotationReviewDismissToggle'
-              disabled={busy}
-              title={t.dismissed ? 'Undo - this is rotated after all' : "Not rotated - don't touch this image"}
-              onClick={() => this.handleToggleDismissed(row.id)}
-            >
-              {t.dismissed ? '↺' : '✕'}
-            </button>
-          </div>
-        </div>
-
-        {rejectReason && <div className='rotationReviewRowError'>Rejected: {rejectReason}</div>}
-      </div>
-    )
-  }
-
   renderGridRow(gridRow, rowIndex) {
     const columnCount = Math.max(1, this.state.columnCount)
     const lastInRow = gridRow[gridRow.length - 1]
@@ -702,7 +741,21 @@ class RotationReviewTool extends React.Component {
 
     return (
       <div className='rotationReviewGridRow' style={{ gridTemplateColumns }} key={rowIndex}>
-        {gridRow.map(row => this.renderTile(row))}
+        {gridRow.map(row => (
+          <RotationReviewTile
+            key={row.id}
+            row={row}
+            tile={this.state.tileState[row.id]}
+            busy={!!this.state.rowBusy[row.id]}
+            rejectReason={this.state.rowRejectReason[row.id]}
+            onCycle={this.handleCycleDirection}
+            onToggleDismissed={this.handleToggleDismissed}
+            onConfirm={this.handleConfirmSingle}
+            onOpen={this.openRotationModal}
+            onHover={this.handleTileHover}
+            onUnhover={this.handleTileUnhover}
+          />
+        ))}
         <RowActionButton
           className='rowConfirmButton rotationReviewRowButton'
           style={{ gridColumn: columnCount + 1 }}
@@ -823,10 +876,15 @@ class RotationReviewTool extends React.Component {
           // still-mounted wrapper instead of swapping the wrapper itself
           // out keeps the one real observed element stable for the life
           // of the whole review session.
+          // With no tiles, "Loading more..." only while a fetch is on its way
+          // or the cursor still has more (a top-up is about to start);
+          // otherwise the list has run out (AUDIT.md L9).
           <div className='rotationReviewGridWrapper' ref={this.gridWrapperRef} onScroll={this.handleScroll}>
-            {rows.length === 0
-              ? <p className='rotationReviewLoadingMore'>Loading more&hellip;</p>
-              : gridRows.map((gridRow, i) => this.renderGridRow(gridRow, i))}
+            {rows.length > 0
+              ? gridRows.map((gridRow, i) => this.renderGridRow(gridRow, i))
+              : (this.state.loadingMore || this.state.nextAfter != null)
+                ? <p className='rotationReviewLoadingMore'>Loading more&hellip;</p>
+                : !this.state.loadMoreError && <p>Nothing left to review.</p>}
             {this.state.loadingMore && rows.length > 0 && <p className='rotationReviewLoadingMore'>Loading more&hellip;</p>}
             {this.state.loadMoreError && <p className='rotationReviewRowError'>{this.state.loadMoreError}</p>}
           </div>

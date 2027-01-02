@@ -11,8 +11,41 @@ import '../css/geocodeReview.css';
 // metro name alone would risk a correction for one place silently
 // "fixing" an unrelated, already-correct place that happens to share a
 // metro name. A row's identity in this table is that same triple.
-function rowKey(row) {
+export function rowKey(row) {
   return `${row.locality}||${row.country}||${row.metro_name}`
+}
+
+// The rows after a Validate/Save/Use-locality on the row keyed `key`:
+// that row with `patch` applied, in place. A correction can give it the
+// same (locality, country, metro) as a row already in the table - some
+// Pisa coordinates already on Florence, say. The server now has those as
+// one group, so they become one row here too, where the edited row was
+// (AUDIT.md L17; two rows with one key shared their React key and edit
+// box). Like the server's grouping: counts add up, and the group counts as
+// validated only if both parts were.
+export function applyGroupChange(rows, key, patch) {
+  const index = rows.findIndex(r => rowKey(r) === key)
+  if (index === -1) return rows
+  const changed = { ...rows[index], ...patch }
+  const newKey = rowKey(changed)
+  const otherIndex = newKey === key ? -1 : rows.findIndex((r, i) => i !== index && rowKey(r) === newKey)
+  if (otherIndex === -1) return rows.map((r, i) => (i === index ? changed : r))
+  const other = rows[otherIndex]
+  const merged = {
+    ...changed,
+    num_images: (changed.num_images || 0) + (other.num_images || 0),
+    num_coords: (changed.num_coords || 0) + (other.num_coords || 0),
+    metro_validated: !!(changed.metro_validated && other.metro_validated),
+    metro_override: !!(changed.metro_override || other.metro_override),
+  }
+  return rows.flatMap((r, i) => (i === index ? [merged] : i === otherIndex ? [] : [r]))
+}
+
+// "X of Y validated", counted from the rows on screen the way the server
+// counts it (groups, and validated groups) - so it moves with every action
+// instead of staying at what the first load said (AUDIT.md L8).
+export function reviewMetrics(rows) {
+  return { total: rows.length, validated: rows.filter(r => r.metro_validated).length }
 }
 
 const SEARCH_DEBOUNCE_MS = 250
@@ -22,7 +55,6 @@ class GeocodeReviewTool extends React.Component {
     super(props)
     this.state = {
       rows: [],
-      metrics: { total: 0, validated: 0 },
       loading: true,
       loadError: null,
       // Per-row (keyed by rowKey) local UI state - the edit box's current
@@ -55,7 +87,6 @@ class GeocodeReviewTool extends React.Component {
         response.data.results.forEach(row => { editText[rowKey(row)] = row.metro_name })
         this.setState({
           rows: response.data.results,
-          metrics: response.data.metrics,
           editText,
           loading: false,
         })
@@ -93,7 +124,8 @@ class GeocodeReviewTool extends React.Component {
   // which would otherwise reset scroll position and every other row's
   // in-progress edit. See the .then() below for how rowKey - built from
   // locality/country/metro_name - gets re-keyed after a correction
-  // changes metro_name.
+  // changes metro_name, and applyGroupChange for a correction that lands
+  // on another row's key.
   runAction(row, body) {
     const key = rowKey(row)
     this.setState(prevState => ({
@@ -123,14 +155,17 @@ class GeocodeReviewTool extends React.Component {
             metro_validated: true,
             metro_override: true,
           }
+        const newKey = rowKey({ ...row, ...patch })
         this.setState(prevState => ({
-          rows: prevState.rows.map(r => (rowKey(r) === key ? { ...r, ...patch } : r)),
+          rows: applyGroupChange(prevState.rows, key, patch),
           rowBusy: { ...prevState.rowBusy, [key]: false },
-          // Re-key editText/suggestions onto the row's new identity (a
-          // correction changes metro_name, which rowKey is built from) so
-          // the input keeps showing the value that was just saved instead
-          // of reverting to whatever the old key's entry was.
-          editText: { ...prevState.editText, [rowKey({ ...row, ...patch })]: patch.metro_name || row.metro_name },
+          // Re-key editText onto the row's new identity (a correction
+          // changes metro_name, which rowKey is built from) so the input
+          // keeps showing the value that was just saved instead of
+          // reverting to whatever the old key's entry was.
+          editText: { ...prevState.editText, [newKey]: patch.metro_name || row.metro_name },
+          // A row this one merged into may have had an error showing.
+          rowError: { ...prevState.rowError, [newKey]: null },
         }))
       })
       .catch(error => {
@@ -243,7 +278,8 @@ class GeocodeReviewTool extends React.Component {
       )
     }
 
-    const { rows, metrics } = this.state
+    const { rows } = this.state
+    const metrics = reviewMetrics(rows)
     // Filtered rather than sliced at "the first validated row" - once
     // Validate/Save correction patch a row in place instead of
     // refetching the whole (backend-pre-sorted) list, the array is no
